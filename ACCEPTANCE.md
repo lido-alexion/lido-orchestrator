@@ -6,6 +6,7 @@
 | Authenticated event envelope helper | Usable as an embedding component | No listener, mailbox reader, provider subscription, or automatic wake is included. |
 | SMTP notifications | Optional and explicitly invoked | At-least-once delivery; requires caller-provided configuration and key. |
 | Worker resource preview and process-free cleanup | Usable with explicit gates | Registered resources only; exact terminal attempt/generation, durable `process_free`, separate inactivity and preservation records, explicit execution, and identity/mount/Git checks are required. Uncertain resources are retained. |
+| Sanitized schema-v3 status publication | Opt-in publisher and fail-closed reader available | Fixed owned directory, strict schema allowlist, 2 MiB bound, serialized monotonic writers, mode-0600 snapshot, typed post-replace durability uncertainty, stale/future reader rejection; no producer cadence or host observations are supplied by this package. |
 | Process-backed cleanup or termination | Unsupported | No process-backed deletion, signaling, or inferred process absence. |
 | OS containment, descendant quiescence, write confinement, and hard runtime quotas | Out of scope | Cleanup byte caps are eligibility limits only. |
 | Provider-native automation, mailbox ingestion, same-chat wake, and external publication/deployment | Unsupported by this package | No provider adapter or publication action is authorized by this candidate. |

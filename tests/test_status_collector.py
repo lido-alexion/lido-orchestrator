@@ -187,5 +187,22 @@ class StatusCollectorTests(unittest.TestCase):
             malformed=collect_status(path,{"state":[],"observed_at":999},now=1000)
             self.assertEqual("unknown",malformed["service"]["state"])
 
+    def test_claims_without_a_known_generation_are_withheld(self):
+        with tempfile.TemporaryDirectory() as td:
+            path=Path(td)/"legacy.db"; db=sqlite3.connect(path)
+            db.executescript("""
+              CREATE TABLE supervisors(id TEXT, project_id TEXT);
+              CREATE TABLE tasks(id TEXT,status TEXT);
+              CREATE TABLE projects(id TEXT);
+              CREATE TABLE responsibility_owners(work_key TEXT, supervisor_id TEXT, generation INTEGER);
+              INSERT INTO supervisors VALUES('sup-a','demo');
+              INSERT INTO projects VALUES('demo');
+              INSERT INTO responsibility_owners VALUES('repo:github.com/example/repo#issue:452','sup-a',NULL);
+            """)
+            db.commit(); db.close()
+            result=collect_status(path, now=1000)
+            self.assertEqual([], result["supervisors"][0]["responsibilities"])
+            self.assertIn("responsibility_identifier_unmapped", result["errors"])
+
 
 if __name__=="__main__": unittest.main()
