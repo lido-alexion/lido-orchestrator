@@ -9,6 +9,7 @@ import time
 import subprocess
 import sys
 import signal
+import socket
 from unittest.mock import patch
 from pathlib import Path
 
@@ -539,6 +540,33 @@ class EngineTests(unittest.TestCase):
                 self.assertEqual("continue",events[0][3]["decision"])
                 self.assertEqual(1,len(list(Path(td).glob("lido-codex-*"))))
             finally:
+                if old is None: os.environ.pop("LIDO_ENABLE_CODEX",None)
+                else: os.environ["LIDO_ENABLE_CODEX"]=old
+
+    @unittest.skipUnless(os.name == "posix", "stdin inheritance smoke uses a POSIX socket")
+    def test_codex_worker_closes_inherited_interactive_stdin(self):
+        with tempfile.TemporaryDirectory() as td:
+            executable=Path(td)/"mock-codex"
+            executable.write_text("#!/usr/bin/env python3\nimport json,pathlib,sys\nsys.stdin.read(1)\nout=pathlib.Path(sys.argv[sys.argv.index('--output-last-message')+1])\nout.write_text(json.dumps({'decision':'stop','summary':'stdin closed','next_steps':[]}))\n")
+            executable.chmod(0o755)
+            old=os.environ.get("LIDO_ENABLE_CODEX"); os.environ["LIDO_ENABLE_CODEX"]="1"
+            saved_stdin=os.dup(0)
+            child_stdin, peer=socket.socketpair()
+            events=[]
+            try:
+                # An open socket with no data models a supervisor stdin pipe/socket
+                # that would leave an interactive child blocked waiting for input.
+                os.dup2(child_stdin.fileno(),0)
+                worker=CodexWorker(enabled=True,executable=str(executable),timeout=2,scratch_root=td,
+                                   event_sink=lambda *event: events.append(event))
+                worker.dispatch({"id":"task","attempt":1,"idempotency_key":"stable","intention":"harmless"})
+                worker.wait(timeout=5)
+                self.assertEqual("completed",events[0][2])
+                self.assertEqual("stdin closed",events[0][3]["summary"])
+            finally:
+                os.dup2(saved_stdin,0)
+                os.close(saved_stdin)
+                child_stdin.close(); peer.close()
                 if old is None: os.environ.pop("LIDO_ENABLE_CODEX",None)
                 else: os.environ["LIDO_ENABLE_CODEX"]=old
 

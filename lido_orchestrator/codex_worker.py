@@ -116,7 +116,8 @@ class CodexWorker:
                 if task["id"] in self._cancelled_tasks:
                     self._cancelled_tasks.discard(task["id"])
                     raise RuntimeError("task was cancelled before Codex launch")
-                proc = subprocess.Popen(command, cwd=scratch, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                proc = subprocess.Popen(command, cwd=scratch, stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                         start_new_session=True,
                                         env={**os.environ, "NO_COLOR": "1", "TMPDIR": scratch})
                 self._processes.add(proc)
