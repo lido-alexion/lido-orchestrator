@@ -155,6 +155,23 @@ SMTP_SUBJECT_PREFIX=[LIDO-WAKE]
         self.assertEqual(1, engine.kwargs["limit"])
         self.assertGreaterEqual(engine.kwargs["lease_seconds"], config.min_interval + config.timeout * 8)
 
+    def test_callback_delivery_does_not_wait_for_global_throttle(self):
+        config = replace(parse_config(CONFIG.replace("min_interval=0", "min_interval=120")), receipt_key=bytes.fromhex(KEY))
+        item = {"id":"worker:e1", "event_type":"worker.escalation", "lease_token":"claim"}
+        class EngineStub:
+            def claim_outbox(self, **kwargs): self.claim = kwargs; return [item]
+            def acquire_smtp_delivery_slot(self, **kwargs): return {"token":"slot", "wait_seconds":120}
+            def release_outbox_claim(self, *args, **kwargs): self.released_event = args[0]
+            def release_smtp_delivery_slot(self, token): self.released_slot = token
+        engine=EngineStub()
+        with patch("lido_orchestrator.smtp_delivery.time.sleep") as sleep:
+            sent=SMTPOutboxAdapter(engine,config).deliver_once(event_id="worker:e1")
+        self.assertEqual(0,sent)
+        sleep.assert_not_called()
+        self.assertEqual("worker:e1",engine.claim["event_id"])
+        self.assertEqual("worker:e1",engine.released_event)
+        self.assertEqual("slot",engine.released_slot)
+
     def test_cli_isolated_fixture_pilot_and_stdin_receipt(self):
         from lido_orchestrator.cli import main
         with tempfile.TemporaryDirectory() as temp:
@@ -176,7 +193,7 @@ SMTP_SUBJECT_PREFIX=[LIDO-WAKE]
             try:
                 engine.register_project("demo",temp)
                 token="fixture-supervisor-token-012345678901234567890123456789"
-                engine.register_supervisor("fixture-supervisor","demo","fixture-worker",token_hash=hashlib.sha256(token.encode()).hexdigest())
+                engine.register_supervisor("fixture-supervisor","demo","fixture-worker",token_hash=hashlib.sha256(token.encode()).hexdigest(),responsibilities=[{"project":"demo","work_id":"smtp-fixture","description":"Synthetic SMTP fixture"}])
                 engine.bind_supervisor_recipient("fixture-supervisor","supervisor@example.invalid",actor="fixture")
                 task=engine.submit("demo","fixture event",approval_required=False,supervisor_id="fixture-supervisor")
                 engine.reconcile()
@@ -258,6 +275,37 @@ SMTP_SUBJECT_PREFIX=[LIDO-WAKE]
                 config=replace(parse_config(CONFIG.replace("min_interval=0","min_interval=60")),receipt_key=bytes.fromhex(KEY))
                 self.assertEqual(0,SMTPOutboxAdapter(engine,config).deliver_once())
                 self.assertEqual(0,engine.db.execute("SELECT next_allowed FROM smtp_delivery_slot WHERE id=1").fetchone()[0])
+            finally: engine.close()
+
+    def test_throttled_callbacks_do_not_advance_deadline_and_retry_sends_at_due_time(self):
+        now=[1000]
+        with tempfile.TemporaryDirectory() as temp:
+            engine=Engine(Path(temp)/"db.sqlite",dry_run=False,clock=lambda:now[0])
+            try:
+                engine.register_project("demo",temp)
+                token="fixture-supervisor-token-012345678901234567890123456789"
+                engine.register_supervisor("sup","demo","label",token_hash=hashlib.sha256(token.encode()).hexdigest(),responsibilities=[{"project":"demo","work_id":"smtp","description":"synthetic"}])
+                engine.bind_supervisor_recipient("sup","supervisor@example.invalid",actor="fixture")
+                event_ids=[]
+                for index in range(9):
+                    task=engine.submit("demo",f"synthetic-{index}",approval_required=False,supervisor_id="sup")
+                    engine.reconcile()
+                    event_ids.append("worker:"+f"event-{index}")
+                    engine.ingest_event(f"event-{index}",task,"failed",{"attempt":1})
+                FakeSMTP.instances.clear()
+                config=replace(parse_config(CONFIG.replace("min_interval=0","min_interval=10")),receipt_key=bytes.fromhex(KEY))
+                adapter=SMTPOutboxAdapter(engine,config,clock=lambda:now[0],smtp_factory=FakeSMTP)
+                self.assertEqual(1,adapter.deliver_once(event_id=event_ids[0]))
+                for event_id in event_ids[1:]:
+                    self.assertEqual(0,adapter.deliver_once(event_id=event_id))
+                self.assertEqual(1,len(FakeSMTP.instances))
+                self.assertEqual(1010,engine.db.execute("SELECT next_allowed FROM smtp_delivery_slot WHERE id=1").fetchone()[0])
+                # Each throttled callback released its exact event claim; retry
+                # at the due time sends without waiting beyond its event lease.
+                now[0]=1010
+                self.assertEqual(1,adapter.deliver_once(event_id=event_ids[1]))
+                self.assertEqual(2,len(FakeSMTP.instances))
+                self.assertEqual(1020,engine.db.execute("SELECT next_allowed FROM smtp_delivery_slot WHERE id=1").fetchone()[0])
             finally: engine.close()
 
 

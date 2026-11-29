@@ -84,10 +84,15 @@ class ReleaseDocumentationAcceptanceTests(unittest.TestCase):
     def test_docs_distinguish_local_loop_from_external_and_native_wakes(self):
         readme = (ROOT / "README.md").read_text()
         onboarding = (ROOT / "ONBOARDING.md").read_text()
+        protocol = (ROOT / "SUPERVISOR_PROTOCOL.md").read_text()
         self.assertIn("five minutes", readme)
         self.assertIn("does not schedule or wake that external supervisor", readme)
         self.assertIn("Native event listeners", readme)
         self.assertIn("not implemented", onboarding)
+        self.assertIn("--enable-smtp", onboarding)
+        self.assertIn("supervisor receive", onboarding)
+        self.assertIn("response was 404", protocol)
+        self.assertIn("same-chat conversation", protocol)
 
     def test_candidate_version_matches_packaging_metadata(self):
         project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]

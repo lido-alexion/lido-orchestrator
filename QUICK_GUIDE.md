@@ -4,12 +4,12 @@ Copy the relevant prompt into the supervisor conversation. For takeover or recov
 
 **Capability notice:** These are intended user-facing prompts, not a guarantee that every lifecycle operation is deployed. Consult [ONBOARDING.md](ONBOARDING.md) and the installed CLI for current support. Report unsupported steps explicitly; never invent successful registration, deboarding, recovery, or event delivery.
 
-The current package supports trusted-local lifecycle management through `lido supervisor`; it does not interpret prompts as commands automatically. Recovery uses explicit takeover, generation increment, token rotation, and per-task audited adoption for never-dispatched pending work; every adopted task returns to approval. A trusted-local operator can explicitly dispose a never-dispatched pending dependency tree. Ambiguous in-flight work is never replayed. Reconciliation reaps expired leases automatically; the cadence does not renew heartbeat. Reaping marks lease state but does not prove that a chat was deleted. Takeover does not restore an unbound recipient. See the protocol for exact behavior and the provider-specific integration gates.
+The current package supports trusted-local lifecycle and responsibility management through `lido supervisor`; it does not interpret prompts as commands automatically. Check the responsibility inventory before registration, declare ownership atomically, and immediately update it when assigned work. Report conflicts to an administrator and do not supervise overlapping work. Legacy registrations are unmapped pending admin review. Recovery uses explicit transfer, generation fencing, and preserved history; never infer ownership from stale or suspended registrations. See the protocol for exact behavior and provider-specific integration gates.
 
 ## Register
 
 ```text
-Register yourself with Lido Orchestrator and enable event-driven supervision while retaining hourly fallback.
+Check Lido's responsibility inventory and normalize all assigned work keys. If any key is already claimed, report the conflict to the administrator and do not supervise overlapping work. Otherwise register with a complete responsibility declaration and retain hourly fallback.
 ```
 
 ## Deboard
@@ -33,7 +33,7 @@ Recover the orphaned supervisor <supervisor-id> from Lido Orchestrator and resum
 ## List supervisors
 
 ```text
-List all registered Lido Orchestrator supervisors, their responsibilities, health and current status.
+List the machine-readable Lido responsibility inventory, unmapped legacy registrations, supervisor health and status. Report conflicts without making ownership guesses.
 ```
 
 ## Check progress

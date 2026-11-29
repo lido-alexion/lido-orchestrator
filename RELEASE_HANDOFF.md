@@ -2,7 +2,17 @@
 
 ## Candidate scope
 
-This generic candidate contains the orchestrator package, public user and supervisor documentation, synthetic tests, conservative process-free cleanup, practical launch notes, and a synthetic launch fixture. It is allowlisted and contains no runtime database, credentials, private adapters, operational records, or historical snapshots. The prompt guide `QUICK_GUIDE.md` is byte-for-byte preserved from the prior public candidate. The public supervisor protocol is preserved verbatim as the prefix of this candidate protocol, followed by the current cleanup boundary.
+This generic candidate adds normalized supervisor responsibilities, authenticated responsibility updates, explicit legacy mapping, a sanitized read-only status collector, and opt-in event-specific SMTP delivery with durable retry. Public onboarding, supervisor guidance, and the prompt guide describe the new operations. The export contains only allowlisted package code, generic documentation, synthetic tests, and release tooling; it excludes runtime databases, credentials, private adapters, operational records, and historical snapshots.
+
+## Responsibilities and status contract
+
+Responsibility claims are atomically unique across supervisors. Authenticated edits require the current token, generation and active lease. Existing registrations remain explicitly unmapped until an operator applies a complete reviewed mapping; migration preserves credentials, generations, task ownership and history. Registration and responsibility claims do not authorize dispatch.
+
+The schema-version-2 collector opens SQLite read-only and emits bounded, sanitized status for downstream administrator interfaces. It separates observed service, reconciliation and effective boot status from database mutation activity, reports current-generation responsibilities and task counts, and leaves process liveness unknown without independent evidence. Explicit cross-project work claims are resolved only when one registered project prefix matches; ambiguous or unmapped identities are withheld with an error. It adds no listener, service or web-server permission.
+
+## Local event notification boundary
+
+Opted-in worker callbacks may attempt one exact event notification before dependent reconciliation. A throttled callback does not reserve a future SMTP slot or advance its deadline; SMTP-only delivery can retry durable outbox items without dispatching work. Signed receipts remain bound to authoritative events, the exact recipient and supervisor generation, with replay fencing. Receipt acceptance does not approve or launch work. Native provider subscription account binding, exact-conversation wake, and subsequent authorized task assignment still require a separately verified isolated pilot.
 
 ## Cleanup capability
 

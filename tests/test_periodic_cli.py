@@ -89,7 +89,7 @@ class PeriodicCliReconciliationAcceptanceTests(unittest.TestCase):
                                cwd=ROOT, env=env, check=True, capture_output=True, text=True, timeout=10)
 
             cli("register-project", "fixture-project", str(project))
-            cli("supervisor", "register", "fixture-supervisor", "fixture-project", "fixture-worker", "--trusted-local")
+            cli("supervisor", "register", "fixture-supervisor", "fixture-project", "fixture-worker", "--responsibilities", '[{"project":"fixture-project","work_id":"fixture-work","description":"Synthetic fixture"}]', "--trusted-local")
             proc = subprocess.Popen([
                 sys.executable, "-m", "lido_orchestrator", "--db", str(db),
                 "--supervisor-stale-seconds", "1", "--supervisor-inactive-seconds", "2",

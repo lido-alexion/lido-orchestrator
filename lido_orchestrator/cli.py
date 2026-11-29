@@ -48,6 +48,20 @@ def _reconcile_cycle(engine, *, source: str, session_id: str, cycle: int) -> lis
             # Telemetry is best effort; it must not change reconciliation behavior.
             pass
 
+def _worker_event(engine, notifier, event_id, task_id, kind, payload):
+    """Persist a callback, notify its exact event when enabled, then hand off work."""
+    accepted = engine.ingest_event(event_id, task_id, kind, payload, reconcile=False)
+    if not accepted:
+        return False
+    if notifier is not None:
+        try:
+            notifier.deliver_once(event_id="worker:" + event_id)
+        except Exception:
+            # The task result is committed; outbox retry remains independently durable.
+            pass
+    engine.reconcile()
+    return True
+
 def main(argv=None):
     p=argparse.ArgumentParser(prog="lido",description="Local durable Codex supervisor (dry-run by default)",allow_abbrev=False)
     p.add_argument("--db",default=os.environ.get("LIDO_DB","lido.sqlite3"))
@@ -62,8 +76,14 @@ def main(argv=None):
     sub=p.add_subparsers(dest="cmd",required=True)
     sub.add_parser("info",help="show command and safety summary")
     sup=sub.add_parser("supervisor"); ss=sup.add_subparsers(dest="supervisor_cmd",required=True)
-    a=ss.add_parser("register"); a.add_argument("supervisor_id"); a.add_argument("project_id"); a.add_argument("worker_id"); a.add_argument("--trusted-local",action="store_true",required=True,help="confirm registration by the trusted local operator")
+    a=ss.add_parser("register"); a.add_argument("supervisor_id"); a.add_argument("project_id"); a.add_argument("worker_id"); a.add_argument("--responsibilities",required=True,help="JSON array of {repository,issue,description} or {project,work_id,description}"); a.add_argument("--trusted-local",action="store_true",required=True,help="confirm registration by the trusted local operator")
     ss.add_parser("list")
+    ss.add_parser("responsibilities",help="machine-readable responsibility and unmapped legacy inventory")
+    a=ss.add_parser("responsibility-backfill",help="apply complete administrator-reviewed legacy ownership mapping"); a.add_argument("--mapping",required=True,help="JSON object mapping every legacy supervisor ID to an array of declarations"); a.add_argument("--actor",required=True,help="trusted local administrator reviewing the complete mapping")
+    a=ss.add_parser("responsibility"); a.add_argument("supervisor_id"); a.add_argument("action",choices=["add","update","remove"]); a.add_argument("--generation",type=int,required=True); a.add_argument("--actor",default="supervisor"); a.add_argument("--declaration",required=True,help="JSON responsibility object");
+    a=ss.add_parser("responsibility-batch",help="atomically apply multiple responsibility changes"); a.add_argument("supervisor_id"); a.add_argument("--generation",type=int,required=True); a.add_argument("--actor",default="supervisor"); a.add_argument("--changes",required=True,help="JSON array of {action, responsibility}")
+    ss.add_parser("responsibility-history",help="machine-readable immutable responsibility history")
+    a=ss.add_parser("responsibility-transfer"); a.add_argument("work_key"); a.add_argument("target_supervisor"); a.add_argument("--expected-owner",required=True); a.add_argument("--expected-generation",type=int,required=True); a.add_argument("--actor",required=True,help="trusted local administrator authorizing recovery")
     a=ss.add_parser("status"); a.add_argument("supervisor_id")
     a=ss.add_parser("unregister"); a.add_argument("supervisor_id"); a.add_argument("--actor",required=True)
     a=ss.add_parser("heartbeat"); a.add_argument("supervisor_id"); a.add_argument("--generation",type=int)
@@ -72,6 +92,7 @@ def main(argv=None):
     a=ss.add_parser("dispose"); a.add_argument("task_id"); a.add_argument("--actor",required=True); a.add_argument("--reason",required=True)
     a=ss.add_parser("reap"); a.add_argument("--actor",required=True,help="trusted local management identity")
     a=ss.add_parser("route"); a.add_argument("supervisor_id"); a.add_argument("event_id"); a.add_argument("--issued",type=int,required=True); a.add_argument("--signature",required=True,help="hex HMAC over supervisor id, event id, authoritative type and issued time")
+    a=ss.add_parser("receive",help="authenticate a scoped SMTP receipt for human review"); a.add_argument("supervisor_id"); a.add_argument("event_id"); a.add_argument("--recipient",required=True); a.add_argument("--receipt-key-file",required=True)
     a=ss.add_parser("bind-recipient"); a.add_argument("supervisor_id"); a.add_argument("recipient"); a.add_argument("--actor",required=True)
     a=ss.add_parser("unbind-recipient"); a.add_argument("recipient"); a.add_argument("--actor",required=True)
     a=sub.add_parser("register-project"); a.add_argument("project_id"); a.add_argument("root"); a.add_argument("--writable",action="store_true")
@@ -87,7 +108,7 @@ def main(argv=None):
     a=sub.add_parser("ack-outbox"); a.add_argument("event_id"); a.add_argument("--actor",default="local-operator"); a.add_argument("--claim-token")
     a=sub.add_parser("smtp-deliver"); a.add_argument("--config",required=True); a.add_argument("--receipt-key-file",required=True); a.add_argument("--enable",action="store_true",help="explicitly enable SMTP delivery for this invocation")
     a=sub.add_parser("verify-receipt"); a.add_argument("--receipt-key-file",required=True)
-    a=sub.add_parser("reconcile"); a.add_argument("--max-tasks",type=int,default=20)
+    a=sub.add_parser("reconcile"); a.add_argument("--max-tasks",type=int,default=20); a.add_argument("--smtp-config"); a.add_argument("--receipt-key-file"); a.add_argument("--enable-smtp",action="store_true",help="explicitly enable SMTP from worker callbacks during this invocation")
     a=sub.add_parser("serve"); a.add_argument("--interval",type=int,default=300); a.add_argument("--once",action="store_true"); a.add_argument("--max-tasks",type=int,default=20)
     a=sub.add_parser("stop"); a.add_argument("state",choices=["on","off"])
     a=sub.add_parser("terminate-workflow"); a.add_argument("workflow_id"); a.add_argument("--actor",default="local-operator"); a.add_argument("--reason",required=True)
@@ -100,8 +121,17 @@ def main(argv=None):
         p.error("supervisor lease thresholds must be positive, ordered, and at most one year")
     if args.codex and os.environ.get("LIDO_ENABLE_CODEX") != "1":
         p.error("--codex also requires LIDO_ENABLE_CODEX=1")
+    notifier = None
+    if args.cmd == "reconcile" and args.enable_smtp:
+        if not args.smtp_config or not args.receipt_key_file: p.error("--enable-smtp requires --smtp-config and --receipt-key-file")
+        if not args.codex: p.error("event-triggered SMTP requires the explicitly enabled worker callback (--codex)")
+        config = replace(load_config(args.smtp_config), receipt_key=load_receipt_key(args.receipt_key_file))
+        if not config.enabled: p.error("SMTP config must set enabled=true")
+        notifier = SMTPOutboxAdapter  # Constructed once Engine is available.
+    elif args.cmd == "reconcile" and (args.smtp_config or args.receipt_key_file):
+        p.error("SMTP configuration requires --enable-smtp")
     worker=CodexWorker(enabled=True,
-        event_sink=lambda eid,tid,kind,payload: engine.ingest_event(eid,tid,kind,payload),
+        event_sink=lambda eid,tid,kind,payload: _worker_event(engine, notifier, eid,tid,kind,payload),
         resource_register=lambda tid,kind,path,root: engine.own_worker_resource(tid,kind,path,root),
         process_started=lambda tid,attempt,generation,pid,pgid: engine.record_worker_process(tid,attempt,generation,pid,pgid),
         process_exited=lambda tid,attempt,generation,pid,code: engine.record_worker_process_exit(tid,attempt,generation,pid,code)) if args.codex else None
@@ -111,15 +141,52 @@ def main(argv=None):
                   supervisor_inactive_seconds=args.supervisor_inactive_seconds,
                   supervisor_orphan_seconds=args.supervisor_orphan_seconds,
                   automatic_worker_cleanup=args.automatic_worker_cleanup)
+    if notifier is not None:
+        notifier = notifier(engine, config)
     try:
         if args.cmd=="register-project": engine.register_project(args.project_id,args.root,read_only=not args.writable); out={"registered":args.project_id}
-        elif args.cmd=="info": out={"commands":["supervisor register|list|status|heartbeat|lifecycle|adopt|dispose|reap|unregister|route|bind-recipient|unbind-recipient","register-project","submit","approve","status","reconcile","serve","smtp-deliver","verify-receipt","worker-resource-verify","worker-resource-authorize","worker-resource-cleanup","worker-resource-policy"],"defaults":{"dispatch":"disabled unless explicitly opted in","approval":"required","network_listener":False,"worker_resource_cleanup":"dry-run; --execute required for explicit deletion","automatic_worker_cleanup":"disabled unless --automatic-worker-cleanup is set; process_free attempts only","supervisor_lease_stale_seconds":args.supervisor_stale_seconds,"supervisor_inactive_seconds":args.supervisor_inactive_seconds,"supervisor_orphan_seconds":args.supervisor_orphan_seconds}}
+        elif args.cmd=="info": out={"commands":["supervisor register|list|responsibilities|responsibility-backfill|responsibility|responsibility-batch|responsibility-history|responsibility-transfer|status|heartbeat|lifecycle|adopt|dispose|reap|unregister|route|receive|bind-recipient|unbind-recipient","register-project","submit","approve","status","reconcile","serve","smtp-deliver","verify-receipt","worker-resource-verify","worker-resource-authorize","worker-resource-cleanup","worker-resource-policy"],"defaults":{"dispatch":"disabled unless explicitly opted in","approval":"required","network_listener":False,"responsibility_claims":"atomic; CLI and Engine registration require declarations; complete admin-reviewed legacy backfill gates all new claims","worker_resource_cleanup":"dry-run; --execute required for explicit deletion","automatic_worker_cleanup":"disabled unless --automatic-worker-cleanup is set; process_free attempts only","supervisor_lease_stale_seconds":args.supervisor_stale_seconds,"supervisor_inactive_seconds":args.supervisor_inactive_seconds,"supervisor_orphan_seconds":args.supervisor_orphan_seconds}}
         elif args.cmd=="supervisor":
             if args.supervisor_cmd=="register":
                 token=secrets.token_urlsafe(32)
-                engine.register_supervisor(args.supervisor_id,args.project_id,args.worker_id,token_hash=hashlib.sha256(token.encode()).hexdigest())
+                try: responsibilities=json.loads(args.responsibilities)
+                except (TypeError, ValueError): p.error("--responsibilities must be a JSON array")
+                engine.register_supervisor(args.supervisor_id,args.project_id,args.worker_id,token_hash=hashlib.sha256(token.encode()).hexdigest(),responsibilities=responsibilities)
                 out={"registered":args.supervisor_id,"project_id":args.project_id,"worker_id":args.worker_id,"generation":1,"trusted_local":True,"route_token_once":token}
             elif args.supervisor_cmd=="list": out={"supervisors":engine.list_supervisors()}
+            elif args.supervisor_cmd=="responsibilities": out=engine.responsibility_inventory()
+            elif args.supervisor_cmd=="responsibility-backfill":
+                try: mapping=json.loads(args.mapping)
+                except (TypeError, ValueError): p.error("--mapping must be a JSON object")
+                out=engine.backfill_responsibilities(mapping,actor=args.actor)
+            elif args.supervisor_cmd=="responsibility-history": out={"history":[dict(r) for r in engine.db.execute("SELECT * FROM responsibility_history ORDER BY id")]}
+            elif args.supervisor_cmd=="responsibility":
+                try: declaration=json.loads(args.declaration)
+                except ValueError: p.error("--declaration must be a JSON object")
+                token=sys.stdin.readline(1026).strip()
+                out=engine.change_responsibility(args.supervisor_id,token=token,generation=args.generation,action=args.action,responsibility=declaration,actor=args.actor)
+            elif args.supervisor_cmd=="responsibility-batch":
+                try: changes=json.loads(args.changes)
+                except (TypeError, ValueError): p.error("--changes must be a JSON array")
+                token=sys.stdin.readline(1026).strip()
+                out={"changes":engine.change_responsibilities(args.supervisor_id,token=token,generation=args.generation,changes=changes,actor=args.actor)}
+            elif args.supervisor_cmd=="responsibility-transfer": out=engine.transfer_responsibility(args.work_key,args.target_supervisor,expected_owner=args.expected_owner,expected_generation=args.expected_generation,actor=args.actor)
+            elif args.supervisor_cmd=="receive":
+                try:
+                    lines=[sys.stdin.readline(1026),sys.stdin.readline(1026)]
+                    if any(len(line)>1024 for line in lines): raise ValueError("oversized receipt input")
+                    route_token, receipt_token=(line.strip() for line in lines)
+                    key=load_receipt_key(args.receipt_key_file)
+                    receipt=verify_receipt(receipt_token,key)
+                    issued=receipt["issued"]
+                    signature=hmac.new(route_token.encode(),
+                        f"{args.supervisor_id}\n{args.event_id}\n{receipt['event_type']}\n{issued}".encode(),
+                        hashlib.sha256).hexdigest()
+                    out=engine.route_verified_supervisor_receipt(args.supervisor_id,args.event_id,
+                        recipient=args.recipient,receipt_token=receipt_token,receipt_key=key,
+                        issued=issued,signature=signature,token=route_token)
+                except Exception:
+                    p.error("supervisor receipt rejected")
             elif args.supervisor_cmd=="status": out=engine.supervisor_status(args.supervisor_id)
             elif args.supervisor_cmd=="unregister": engine.unregister_supervisor(args.supervisor_id,actor=args.actor); out={"revoked":args.supervisor_id}
             elif args.supervisor_cmd=="heartbeat":

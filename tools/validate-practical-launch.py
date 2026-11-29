@@ -33,6 +33,7 @@ def main() -> None:
             engine.register_supervisor(
                 "pilot-supervisor", "pilot-fixture", "fixture-worker",
                 token_hash=hashlib.sha256(b"synthetic-only-token").hexdigest(),
+                responsibilities=[{"project":"pilot-fixture","work_id":"launch-smoke","description":"Disposable launch fixture"}],
             )
             task_id = engine.submit(
                 "pilot-fixture", "Synthetic read-only planning task",
