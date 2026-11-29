@@ -37,20 +37,24 @@ class StatusCollectorTests(unittest.TestCase):
               INSERT INTO responsibility_legacy VALUES('sup-empty','unmapped');
             """)
             db.commit(); db.close()
-            status=collect_status(path,{"state":"healthy","boot_enabled":True,"observed_at":999},
+            status=collect_status(path,{"state":"healthy","boot_enabled":True,"restart_count":3,"observed_at":999},
                 reconciliation_observation={"state":"healthy","observed_at":999,"last_success_at":998,"cycle_count":4,"version":"0.1.2"},
                 boot_observation={"state":"healthy","observed_at":999,"enabled":True},now=1000)
-            self.assertEqual(2,status["schema_version"])
+            self.assertEqual(3,status["schema_version"])
             self.assertEqual("healthy",status["service"]["state"])
+            self.assertEqual(3,status["service"]["restart_count"])
             self.assertEqual("healthy",status["reconciliation"]["state"])
             self.assertEqual("fresh",status["boot"]["freshness"])
             self.assertEqual("issue-452",status["supervisors"][0]["responsibilities"][0]["work_id"])
             self.assertEqual(1,status["supervisors"][0]["task_evidence"]["running"])
             self.assertEqual(0,status["supervisors"][0]["task_evidence"]["attempted"])
+            self.assertEqual({"ready":0,"awaiting_approval":0,"needs_review":0},
+                             status["supervisors"][0]["task_evidence"]["pending_counts"])
             self.assertEqual("unknown",status["supervisors"][0]["task_evidence"]["process_liveness"])
             empty=next(s for s in status["supervisors"] if s["supervisor_id"]=="sup-empty")
             self.assertEqual([],empty["responsibilities"])
             self.assertTrue(empty["legacy_unmapped"])
+            self.assertEqual("unmapped",empty["legacy_inventory"])
             self.assertEqual("not_implemented",status["event_integration"])
             text=json.dumps(status)
             for secret in ("private-token-hash","secret-intent","private-worker","hidden-label","/private/root","raw-task-secret","payload secret"):
@@ -59,11 +63,14 @@ class StatusCollectorTests(unittest.TestCase):
     def test_old_schema_partial_and_invalid_observations_are_unknown(self):
         with tempfile.TemporaryDirectory() as td:
             path=Path(td)/"old.db"; db=sqlite3.connect(path)
-            db.executescript("CREATE TABLE supervisors(id TEXT); CREATE TABLE tasks(id TEXT,status TEXT);")
+            db.executescript("CREATE TABLE supervisors(id TEXT); CREATE TABLE tasks(id TEXT,status TEXT); INSERT INTO supervisors VALUES('old-sup');")
             db.commit(); db.close()
             s=collect_status(path,{"state":"active","boot_enabled":"yes","observed_at":True},now=1000)
             self.assertNotIn("database_schema_unsupported",s["errors"])
             self.assertEqual("unknown",s["service"]["state"])
+            self.assertIn("responsibility_registry_unavailable",s["errors"])
+            self.assertIsNone(s["supervisors"][0]["legacy_unmapped"])
+            self.assertEqual("unavailable",s["supervisors"][0]["legacy_inventory"])
             self.assertIsNone(s["service"]["boot_enabled"])
             self.assertEqual("unknown",s["reconciliation"]["state"])
             self.assertIsNone(s["database"]["last_mutation_at"])
@@ -152,6 +159,33 @@ class StatusCollectorTests(unittest.TestCase):
             self.assertEqual(999,s["database"]["last_mutation_at"])
             self.assertIn("service_stale",s["errors"])
             self.assertIsNone(s["boot"]["enabled"])
+
+    def test_restart_count_validation_and_current_generation_pending_counts(self):
+        with tempfile.TemporaryDirectory() as td:
+            path=Path(td)/"status.db"; db=sqlite3.connect(path)
+            db.executescript("""
+              CREATE TABLE supervisors(id TEXT, project_id TEXT, generation INTEGER, created REAL, heartbeat REAL, lifecycle TEXT, revoked REAL);
+              CREATE TABLE tasks(id TEXT, status TEXT, supervisor_id TEXT, supervisor_generation INTEGER);
+              CREATE TABLE responsibility_legacy(supervisor_id TEXT, inventory_state TEXT);
+              INSERT INTO supervisors VALUES('sup-a','demo',2,900,990,'active',NULL);
+              INSERT INTO tasks VALUES('secret-old','awaiting_approval','sup-a',1);
+              INSERT INTO tasks VALUES('secret-ready','ready','sup-a',2);
+              INSERT INTO tasks VALUES('secret-review','needs_review','sup-a',2);
+              INSERT INTO tasks VALUES('secret-running','running','sup-a',2);
+              INSERT INTO responsibility_legacy VALUES('sup-a','reviewed');
+            """)
+            db.commit(); db.close()
+            result=collect_status(path,{"state":"active","observed_at":999,"restart_count":4},now=1000)
+            evidence=result["supervisors"][0]["task_evidence"]
+            self.assertEqual(4,result["service"]["restart_count"])
+            self.assertEqual({"ready":1,"awaiting_approval":0,"needs_review":1},evidence["pending_counts"])
+            self.assertEqual("reviewed",result["supervisors"][0]["legacy_inventory"])
+            self.assertNotIn("secret-",json.dumps(result))
+            invalid=collect_status(path,{"state":"active","observed_at":999,"restart_count":True},now=1000)
+            self.assertIsNone(invalid["service"]["restart_count"])
+            self.assertIn("service_restart_count_invalid",invalid["errors"])
+            malformed=collect_status(path,{"state":[],"observed_at":999},now=1000)
+            self.assertEqual("unknown",malformed["service"]["state"])
 
 
 if __name__=="__main__": unittest.main()

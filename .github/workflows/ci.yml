@@ -54,7 +54,7 @@ jobs:
           python - "$RUNNER_TEMP/status.json" <<'PY'
           import json, sys
           status = json.load(open(sys.argv[1], encoding="utf-8"))
-          assert status["schema_version"] == 2
+          assert status["schema_version"] == 3
           assert status["service"]["boot_enabled"] is True
           assert "database" in status and "supervisors" in status and "reconciliation" in status and "boot" in status
           PY
