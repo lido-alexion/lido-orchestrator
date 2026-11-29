@@ -92,3 +92,7 @@ Passing synthetic checks establish orchestration and documentation behavior only
 - No external action, deployment, service activation, publication, or production change is part of this guide.
 
 An independent supervisor performs the real non-production pilot and release review. It should verify current CLI help, run the documented synthetic suite from a clean checkout, inspect the allowlisted export and inventory, and report the exact evidence and remaining gates before any separate release decision.
+
+## Practical launch versus event-driven objective
+
+A deployed dry-run service and isolated real-worker pilot establish local platform readiness only. They do not establish immediate ChatGPT supervisor wake-up or existing-supervisor adoption. For an event-driven deployment, acceptance additionally requires a real worker completion or failure to wake the exact authorized supervisor conversation, authenticate and deduplicate the authoritative event, and advance the next permitted task without waiting for an hourly run. A generic notification round trip alone is insufficient. If provider access is unavailable, explicitly report that objective as incomplete rather than calling the full event-driven workflow operational. The local fallback remains useful for inspection and recovery. Reusable verification prompts and commands: [QUICK_GUIDE.md](QUICK_GUIDE.md).
