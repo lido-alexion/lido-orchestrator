@@ -12,8 +12,9 @@ import time
 from pathlib import Path
 from urllib.parse import quote
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 SERVICE_STATES = {"active", "inactive", "failed", "unknown"}
+PENDING_TASK_STATES = ("ready", "awaiting_approval", "needs_review")
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}\Z")
 MAX_SUPERVISORS = 500
 MAX_WORK = 2000
@@ -36,7 +37,7 @@ def _observation(value, current, max_age, errors, prefix):
         errors.append(prefix + "_missing")
         return fields
     state, stamp = value.get("state"), value.get("observed_at")
-    if state not in {"healthy", "active", "inactive", "failed", "unknown"} or isinstance(stamp, bool) or not isinstance(stamp, (int, float)):
+    if not isinstance(state, str) or state not in {"healthy", "active", "inactive", "failed", "unknown"} or isinstance(stamp, bool) or not isinstance(stamp, (int, float)):
         errors.append(prefix + "_invalid")
         return fields
     age = current - stamp
@@ -54,9 +55,16 @@ def collect_status(database, service_observation=None, *, reconciliation_observa
     errors = []
     service = _observation(service_observation, current, stale_after_seconds, errors, "service")
     service["boot_enabled"] = None
+    service["restart_count"] = None
     if isinstance(service_observation, dict) and isinstance(service_observation.get("boot_enabled"), bool):
         service["boot_enabled"] = service_observation["boot_enabled"]
     elif isinstance(service_observation, dict): errors.append("service_boot_invalid")
+    if isinstance(service_observation, dict):
+        restart_count = service_observation.get("restart_count")
+        if isinstance(restart_count, int) and not isinstance(restart_count, bool) and restart_count >= 0:
+            service["restart_count"] = restart_count
+        elif restart_count is not None:
+            errors.append("service_restart_count_invalid")
     boot = _observation(boot_observation, current, stale_after_seconds, errors, "boot_observation")
     boot["enabled"] = boot_observation.get("enabled") if isinstance(boot_observation, dict) and isinstance(boot_observation.get("enabled"), bool) else None
     if isinstance(boot_observation, dict) and boot["enabled"] is None: errors.append("boot_observation_invalid")
@@ -106,8 +114,11 @@ def collect_status(database, service_observation=None, *, reconciliation_observa
         if stamps:
             result["database"].update(last_mutation_at=max(stamps), last_mutation_age_seconds=max(0, int(current-max(stamps))))
         legacy = {}
-        if "responsibility_legacy" in tables and {"supervisor_id", "inventory_state"} <= _cols(db, "responsibility_legacy"):
+        legacy_available = "responsibility_legacy" in tables and {"supervisor_id", "inventory_state"} <= _cols(db, "responsibility_legacy")
+        if legacy_available:
             legacy = {r["supervisor_id"]: r["inventory_state"] for r in db.execute("SELECT supervisor_id,inventory_state FROM responsibility_legacy")}
+        else:
+            errors.append("responsibility_registry_unavailable")
         registered_projects = set()
         if "projects" in tables and "id" in _cols(db, "projects"):
             registered_projects = {r[0] for r in db.execute("SELECT id FROM projects") if _safe_id(r[0])}
@@ -160,16 +171,27 @@ def collect_status(database, service_observation=None, *, reconciliation_observa
                     project, work_id = matches[0]
                     works.append({"kind":"work","project":project,"work_id":work_id,"generation":item["generation"],"conflict":conflict})
                 else: errors.append("responsibility_identifier_unmapped")
-            current_tasks = {"running": None, "attempted": None, "dispatch_intents": None, "process_liveness": "unknown"}
+            current_tasks = {"running": None, "attempted": None, "dispatch_intents": None,
+                             "pending_counts": None, "process_liveness": "unknown"}
             if {"supervisor_id","supervisor_generation","status"} <= tc and generation is not None:
                 fence=(s["id"],generation)
                 current_tasks["running"]=db.execute("SELECT count(*) FROM tasks WHERE supervisor_id=? AND supervisor_generation=? AND status='running'",fence).fetchone()[0]
+                current_tasks["pending_counts"] = {state: db.execute(
+                    "SELECT count(*) FROM tasks WHERE supervisor_id=? AND supervisor_generation=? AND status=?",
+                    (*fence, state)).fetchone()[0] for state in PENDING_TASK_STATES}
                 if "attempts" in tc: current_tasks["attempted"]=db.execute("SELECT count(*) FROM tasks WHERE supervisor_id=? AND supervisor_generation=? AND attempts>0",fence).fetchone()[0]
                 if "dispatch_intents" in tables and "id" in tc:
                     current_tasks["dispatch_intents"]=db.execute("SELECT count(*) FROM dispatch_intents d JOIN tasks t ON t.id=d.task_id WHERE t.supervisor_id=? AND t.supervisor_generation=?",fence).fetchone()[0]
-            elif "supervisor_id" in tc: errors.append("task_generation_fence_unavailable")
+            else: errors.append("task_generation_fence_unavailable")
+            legacy_state = legacy.get(s["id"]) if legacy_available else "unavailable"
+            if legacy_available and legacy_state is None:
+                legacy_state = "declared"
+            elif legacy_available and legacy_state not in {"unmapped", "reviewed"}:
+                legacy_state = "unknown"
+                errors.append("responsibility_registry_invalid")
             result["supervisors"].append({"supervisor_id":sid,"project":_safe_id(s.get("project_id")),"generation":generation,
-                "lifecycle":life,"heartbeat_age_seconds":age,"legacy_unmapped":legacy.get(s["id"]) == "unmapped",
+                "lifecycle":life,"heartbeat_age_seconds":age,"legacy_unmapped":legacy_state == "unmapped" if legacy_available else None,
+                "legacy_inventory":legacy_state,
                 "responsibilities":works,"task_evidence":current_tasks})
         # Native provider/event integrations do not exist in this package. A
         # configured recipient is not evidence of a native integration.
