@@ -179,8 +179,8 @@ class EngineTests(unittest.TestCase):
         import hashlib, hmac
         self.e.register_project("other",self.tmp.name)
         token_a=b"fixture-token-a-0123456789abcdef"; token_b=b"fixture-token-b-0123456789abcdef"
-        self.e.register_supervisor("sup-a","demo","worker-a",token_hash=hashlib.sha256(token_a).hexdigest())
-        self.e.register_supervisor("sup-b","other","worker-b",token_hash=hashlib.sha256(token_b).hexdigest())
+        self.e.register_supervisor("sup-a","demo","worker-a",token_hash=hashlib.sha256(token_a).hexdigest(),responsibilities=[{"project":"demo","work_id":"sup-a","description":"Synthetic fixture"}])
+        self.e.register_supervisor("sup-b","other","worker-b",token_hash=hashlib.sha256(token_b).hexdigest(),responsibilities=[{"project":"other","work_id":"sup-b","description":"Synthetic fixture"}])
         tid=self.e.submit("demo","synthetic",approval_required=False,supervisor_id="sup-a"); self.e.reconcile(); self.e.ingest_event("sup-event",tid,"failed",{"note":"authoritative"})
         issued=int(self.clock.now); kind="worker.escalation"
         sig=hmac.new(token_a,f"sup-a\nsup-event\n{kind}\n{issued}".encode(),hashlib.sha256).hexdigest()
@@ -217,7 +217,7 @@ class EngineTests(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()): invoke(["--supervisor-stale-seconds","20","--supervisor-inactive-seconds","10","--supervisor-orphan-seconds","40","info"])
         with self.assertRaises(SystemExit):
             with contextlib.redirect_stderr(io.StringIO()): invoke(["supervisor","register","cli-sup","cli-demo","worker-cli"])
-        enrolled=invoke(["supervisor","register","cli-sup","cli-demo","worker-cli","--trusted-local"])
+        enrolled=invoke(["supervisor","register","cli-sup","cli-demo","worker-cli","--responsibilities", '[{"project":"cli-demo","work_id":"cli-work","description":"Synthetic CLI work"}]',"--trusted-local"])
         token=enrolled["route_token_once"]
         engine=Engine(db,dry_run=False)
         try:
@@ -425,10 +425,23 @@ class EngineTests(unittest.TestCase):
         self.clock.now += 3
         self.assertEqual([tid],self.e.reconcile())
         self.assertEqual(2,self.e.get_task(tid)["attempts"])
-        self.assertTrue(self.e.ingest_event("late-attempt-1",tid,"completed",{"attempt":1,"decision":"stop"}))
+        reconciliations=[]
+        original_reconcile=self.e.reconcile
+        self.e.reconcile=lambda: reconciliations.append(True)
+        self.assertFalse(self.e.ingest_event("late-attempt-1",tid,"completed",{"attempt":1,"decision":"stop"}))
         self.assertEqual("running",self.e.get_task(tid)["status"])
+        self.assertEqual([], reconciliations)
+        self.e.reconcile=original_reconcile
         self.assertTrue(self.e.ingest_event("attempt-2",tid,"completed",{"attempt":2,"decision":"stop"}))
         self.assertEqual("succeeded",self.e.get_task(tid)["status"])
+        reconciliations.clear()
+        self.e.reconcile=lambda: reconciliations.append(True)
+        self.assertFalse(self.e.ingest_event("attempt-2",tid,"completed",{"attempt":2,"decision":"stop"}))
+        with self.assertRaisesRegex(ValueError,"unknown task"):
+            self.e.ingest_event("unknown-task-event","missing","completed",{"attempt":1})
+        self.assertEqual([], reconciliations)
+        self.e.reconcile=original_reconcile
+        self.assertEqual(2,len(self.worker.calls))
 
     def test_worker_failure_event_is_ambiguous_and_never_retried(self):
         tid=self.e.submit("demo","may have partial effect",approval_required=False)
@@ -464,7 +477,8 @@ class EngineTests(unittest.TestCase):
         tid=self.e.submit("demo","inspect",approval_required=False)
         self.e.reconcile()
         self.clock.now += 11
-        self.assertTrue(self.e.ingest_event("after-lease",tid,"completed",{"attempt":1,"decision":"stop"}))
+        self.assertFalse(self.e.ingest_event("after-lease",tid,"completed",{"attempt":1,"decision":"stop"}))
+        self.e.reconcile()
         self.assertEqual("needs_review",self.e.get_task(tid)["status"])
 
     def test_explicit_preapproval_is_bounded_by_safe_policy(self):

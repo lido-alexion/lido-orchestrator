@@ -182,21 +182,27 @@ class SMTPOutboxAdapter:
         self.engine, self.config, self.clock = engine, config, clock
         self.smtp_factory = smtp_factory or smtplib.SMTP
 
-    def deliver_once(self, *, limit: int = 10) -> int:
+    def deliver_once(self, *, limit: int = 10, event_id: str | None = None) -> int:
         if not self.config.enabled:
             return 0
         items = self.engine.claim_outbox(owner="smtp-adapter", limit=1,
             lease_seconds=min(5000, max(60, int(self.config.timeout * 8 + self.config.min_interval + 10))),
-            event_types=("worker.escalation", "worker.supervisor_decision"), recipient=self.config.recipients[0])
+            event_types=("worker.escalation", "worker.supervisor_decision"), recipient=self.config.recipients[0],
+            event_id=event_id)
         if not items: return 0
         item = items[0]
         slot = self.engine.acquire_smtp_delivery_slot(
             lease_seconds=min(5000, max(60, int(self.config.timeout * 8 + self.config.min_interval + 10))),
-            min_interval=self.config.min_interval)
+            min_interval=self.config.min_interval, wait_if_throttled=event_id is None)
         if slot is None:
             self.engine.release_outbox_claim(item["id"], claim_token=item["lease_token"])
             return 0
         try:
+            if event_id is not None and slot["wait_seconds"] > 0:
+                # Defensive for alternate Engine implementations: callbacks
+                # must never sleep or retain a reservation for a future slot.
+                self.engine.release_outbox_claim(item["id"], claim_token=item["lease_token"])
+                return 0
             if slot["wait_seconds"] > 0: time.sleep(slot["wait_seconds"])
             # The one-row event lease covers throttle and SMTP, while the DB
             # slot serializes independent processes sharing this database.

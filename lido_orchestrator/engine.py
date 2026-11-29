@@ -2,10 +2,14 @@
 from __future__ import annotations
 
 import json
+import hashlib
+import hmac
 import sqlite3
 import time
 import threading
 import uuid
+import re
+from urllib.parse import unquote, urlsplit
 from pathlib import Path
 from typing import Any, Protocol
 from . import resource_cleanup
@@ -114,6 +118,15 @@ class Engine:
           actor TEXT NOT NULL, reason TEXT NOT NULL, expires REAL NOT NULL, created REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS supervisors(id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id),
           worker_id TEXT NOT NULL, token_hash TEXT NOT NULL, created REAL NOT NULL, revoked REAL);
+        CREATE TABLE IF NOT EXISTS responsibilities(id INTEGER PRIMARY KEY, supervisor_id TEXT NOT NULL REFERENCES supervisors(id),
+          generation INTEGER NOT NULL, work_key TEXT NOT NULL, description TEXT NOT NULL, created REAL NOT NULL,
+          updated REAL NOT NULL, UNIQUE(supervisor_id,work_key));
+        CREATE TABLE IF NOT EXISTS responsibility_owners(work_key TEXT PRIMARY KEY, supervisor_id TEXT NOT NULL REFERENCES supervisors(id),
+          generation INTEGER NOT NULL, assigned REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS responsibility_history(id INTEGER PRIMARY KEY AUTOINCREMENT, work_key TEXT NOT NULL,
+          supervisor_id TEXT NOT NULL, generation INTEGER NOT NULL, action TEXT NOT NULL, description TEXT, actor TEXT NOT NULL, at REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS responsibility_legacy(supervisor_id TEXT PRIMARY KEY REFERENCES supervisors(id),
+          inventory_state TEXT NOT NULL DEFAULT 'unmapped', note TEXT NOT NULL, created REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS supervisor_routes(supervisor_id TEXT NOT NULL REFERENCES supervisors(id),
           event_id TEXT NOT NULL REFERENCES events(id), routed REAL NOT NULL, PRIMARY KEY(supervisor_id,event_id));
         CREATE TABLE IF NOT EXISTS supervisor_recipients(recipient TEXT PRIMARY KEY,
@@ -138,6 +151,9 @@ class Engine:
         CREATE INDEX IF NOT EXISTS tasks_sched ON tasks(status,available_at,created);
         CREATE INDEX IF NOT EXISTS tasks_lease ON tasks(status,lease_until);
         """)
+        # Existing databases receive an explicit unmapped inventory row. No
+        # project/task inference is used to backfill responsibility ownership.
+        self.db.execute("INSERT OR IGNORE INTO responsibility_legacy(supervisor_id,note,created) SELECT s.id,'pre-responsibility registry; administrator review required',s.created FROM supervisors s WHERE NOT EXISTS (SELECT 1 FROM responsibility_history h WHERE h.supervisor_id=s.id)")
         supcols = {r[1] for r in self.db.execute("PRAGMA table_info(supervisors)")}
         for name, decl in (("generation", "INTEGER NOT NULL DEFAULT 1"), ("heartbeat", "REAL"),
                            ("lifecycle", "TEXT NOT NULL DEFAULT 'active'"), ("lifecycle_since", "REAL")):
@@ -218,8 +234,9 @@ class Engine:
         if not 1 <= limit <= 1000: raise ValueError("limit must be between 1 and 1000")
         return [dict(r) for r in self.db.execute("SELECT * FROM outbox WHERE delivered IS NULL ORDER BY created LIMIT ?", (limit,))]
 
-    def acquire_smtp_delivery_slot(self, *, lease_seconds: int, min_interval: float) -> dict[str, Any] | None:
-        """Serialize SMTP senders and reserve the next send time across processes."""
+    def acquire_smtp_delivery_slot(self, *, lease_seconds: int, min_interval: float,
+                                   wait_if_throttled: bool = True) -> dict[str, Any] | None:
+        """Serialize SMTP senders; optionally refuse throttled work without reserving a future slot."""
         if not 1 <= lease_seconds <= 5000 or not 0 <= min_interval <= 3600:
             raise ValueError("invalid SMTP delivery slot bounds")
         now = self.clock()
@@ -231,6 +248,9 @@ class Engine:
                     self.db.execute("COMMIT"); return None
                 token = uuid.uuid4().hex
                 send_at = max(now, row["next_allowed"])
+                if not wait_if_throttled and send_at > now:
+                    self.db.execute("COMMIT")
+                    return None
                 self.db.execute("UPDATE smtp_delivery_slot SET token=?,lease_until=?,next_allowed=? WHERE id=1",
                                 (token, now + lease_seconds, send_at + min_interval))
                 self.db.execute("COMMIT")
@@ -251,7 +271,8 @@ class Engine:
                 raise
 
     def claim_outbox(self, *, owner: str, limit: int = 20, lease_seconds: int = 60,
-                     event_types: tuple[str, ...] | None = None, recipient: str | None = None) -> list[dict[str, Any]]:
+                     event_types: tuple[str, ...] | None = None, recipient: str | None = None,
+                     event_id: str | None = None) -> list[dict[str, Any]]:
         """Lease due events atomically. Delivery is at least once; consumers dedupe by id."""
         if not owner.strip() or not 1 <= limit <= 100 or not 1 <= lease_seconds <= 5000:
             raise ValueError("owner, limit (1–100), and lease (1–5000s) are required")
@@ -266,6 +287,11 @@ class Engine:
                 if event_types is not None:
                     sql += " AND event_type IN (" + ",".join("?" for _ in event_types) + ")"
                     params += tuple(event_types)
+                if event_id is not None:
+                    if not isinstance(event_id, str) or not event_id or len(event_id) > 200:
+                        raise ValueError("invalid outbox event identifier")
+                    sql += " AND id=?"
+                    params += (event_id,)
                 if recipient is not None:
                     sql += " AND EXISTS (SELECT 1 FROM events e JOIN tasks t ON t.id=e.task_id JOIN supervisors s ON s.id=t.supervisor_id JOIN supervisor_recipients r ON r.supervisor_id=s.id WHERE e.id=substr(outbox.id,8) AND r.recipient=? AND r.enabled=1 AND t.supervisor_generation=s.generation AND s.revoked IS NULL AND s.lifecycle='active' AND COALESCE(s.heartbeat,s.created)+?>?)"
                     params += (recipient, self.supervisor_stale_seconds, now)
@@ -354,20 +380,206 @@ class Engine:
         except Exception:
             self.db.execute("ROLLBACK"); raise
 
-    def register_supervisor(self, supervisor_id: str, project_id: str, worker_id: str, *, token_hash: str):
-        if not supervisor_id.strip() or not worker_id.strip() or len(supervisor_id)>100 or len(worker_id)>100 or len(token_hash)!=64:
+    def register_supervisor(self, supervisor_id: str, project_id: str, worker_id: str, *, token_hash: str, responsibilities: list[dict]):
+        valid_label = lambda value: isinstance(value, str) and value == value.strip() and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,99}", value) is not None
+        if not valid_label(supervisor_id) or not valid_label(project_id) or not valid_label(worker_id) or not isinstance(token_hash, str) or len(token_hash)!=64:
             raise ValueError("invalid supervisor registration")
-        try: int(token_hash, 16)
-        except (TypeError, ValueError): raise ValueError("invalid supervisor registration") from None
+        if not re.fullmatch(r"[0-9a-f]{64}", token_hash): raise ValueError("invalid supervisor registration")
         if not self.db.execute("SELECT 1 FROM projects WHERE id=?",(project_id,)).fetchone(): raise ValueError("unknown project")
+        if not isinstance(responsibilities, list) or not responsibilities: raise ValueError("at least one responsibility declaration is required")
+        normalized = [self.normalize_responsibility(x) for x in responsibilities]
+        if len({k for k,_ in normalized}) != len(normalized): raise ValueError("duplicate normalized responsibility")
         self.db.execute("BEGIN IMMEDIATE")
         try:
+            if self.db.execute("SELECT 1 FROM responsibility_legacy WHERE inventory_state='unmapped' LIMIT 1").fetchone():
+                raise ValueError("legacy responsibility inventory requires complete administrator-reviewed backfill")
             now=self.clock()
             self.db.execute("INSERT INTO supervisors(id,project_id,worker_id,token_hash,created,revoked,generation,heartbeat,lifecycle,lifecycle_since) VALUES(?,?,?,?,?,NULL,1,?,'active',?)",
                             (supervisor_id,project_id,worker_id,token_hash,now,now,now))
-            self._audit("supervisor_registered",supervisor_id,{"project_id":project_id,"worker_id":worker_id,"trusted_local":True})
+            conflicts=self.db.execute("SELECT work_key,supervisor_id,generation FROM responsibility_owners WHERE work_key IN (%s)" % ",".join("?" for _ in normalized),tuple(k for k,_ in normalized)).fetchall()
+            if conflicts: raise ValueError("responsibility conflict: "+", ".join(f"{r['work_key']} owned by {r['supervisor_id']} generation {r['generation']}" for r in conflicts))
+            for key, desc in normalized:
+                self.db.execute("INSERT INTO responsibility_owners VALUES(?,?,?,?)",(key,supervisor_id,1,now))
+                self.db.execute("INSERT INTO responsibilities(supervisor_id,generation,work_key,description,created,updated) VALUES(?,?,?,?,?,?)",(supervisor_id,1,key,desc,now,now))
+                self.db.execute("INSERT INTO responsibility_history(work_key,supervisor_id,generation,action,description,actor,at) VALUES(?,?,?,'add',?,?,?)",(key,supervisor_id,1,desc,"local-operator",now))
+            self._audit("supervisor_registered",supervisor_id,{"project_id":project_id,"worker_id":worker_id,"trusted_local":True,"responsibility_count":len(normalized)})
             self.db.execute("COMMIT")
         except Exception: self.db.execute("ROLLBACK"); raise
+
+    def backfill_responsibilities(self, mapping: dict, *, actor: str):
+        """Atomically apply a complete, explicitly reviewed legacy ownership mapping."""
+        if not isinstance(actor, str) or not actor.strip() or not isinstance(mapping, dict):
+            raise ValueError("backfill requires a complete mapping and administrator actor")
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            expected = {r[0] for r in self.db.execute("SELECT supervisor_id FROM responsibility_legacy WHERE inventory_state='unmapped'")}
+            if set(mapping) != expected:
+                raise ValueError("mapping must include every and only unmapped legacy supervisor")
+            claims = []
+            for sid, declarations in mapping.items():
+                if not isinstance(declarations, list): raise ValueError(f"mapping for {sid} must be an array")
+                normalized = [self.normalize_responsibility(item) for item in declarations]
+                if len({key for key, _ in normalized}) != len(normalized): raise ValueError(f"duplicate responsibility for {sid}")
+                claims.extend((sid, key, desc) for key, desc in normalized)
+            keys = [key for _, key, _ in claims]
+            if len(keys) != len(set(keys)): raise ValueError("legacy mappings contain overlapping ownership")
+            if keys:
+                existing = self.db.execute("SELECT work_key,supervisor_id FROM responsibility_owners WHERE work_key IN (%s)" % ",".join("?" for _ in keys), keys).fetchall()
+                if existing: raise ValueError("responsibility conflict: " + ", ".join(f"{r['work_key']} owned by {r['supervisor_id']}" for r in existing))
+            now = self.clock()
+            for sid, key, desc in claims:
+                sup = self.db.execute("SELECT generation FROM supervisors WHERE id=?", (sid,)).fetchone()
+                if not sup: raise ValueError(f"legacy supervisor disappeared: {sid}")
+                self.db.execute("INSERT INTO responsibility_owners VALUES(?,?,?,?)", (key,sid,sup["generation"],now))
+                self.db.execute("INSERT INTO responsibilities(supervisor_id,generation,work_key,description,created,updated) VALUES(?,?,?,?,?,?)", (sid,sup["generation"],key,desc,now,now))
+                self.db.execute("INSERT INTO responsibility_history(work_key,supervisor_id,generation,action,description,actor,at) VALUES(?,?,?,'backfill',?,?,?)", (key,sid,sup["generation"],desc,actor.strip(),now))
+            for sid in expected:
+                self.db.execute("UPDATE responsibility_legacy SET inventory_state='reviewed',note=?,created=? WHERE supervisor_id=? AND inventory_state='unmapped'", (f"complete mapping reviewed by {actor.strip()}",now,sid))
+            self._audit("responsibility_backfill", "legacy", {"actor":actor.strip(),"supervisors":sorted(expected),"claims":len(claims)})
+            self.db.execute("COMMIT")
+            return {"reviewed_supervisors":sorted(expected),"claims":len(claims)}
+        except Exception:
+            if self.db.in_transaction: self.db.execute("ROLLBACK")
+            raise
+
+    @staticmethod
+    def normalize_responsibility(item: dict) -> tuple[str, str]:
+        """Return stable work key and display description for a declared responsibility."""
+        if not isinstance(item, dict): raise ValueError("responsibility must be an object")
+        if set(item) not in ({"repository", "issue", "description"}, {"project", "work_id", "description"}):
+            raise ValueError("responsibility must use exactly one supported declaration shape")
+        description = item.get("description")
+        if not isinstance(description, str) or not description.strip() or len(description.strip()) > 1000:
+            raise ValueError("responsibility requires a description (1..1000 characters)")
+        if "repository" in item or "issue" in item:
+            repo, issue = item.get("repository"), item.get("issue")
+            if (not isinstance(repo, str) or repo != repo.strip() or any(c.isspace() or ord(c) < 32 for c in repo)
+                    or not isinstance(issue, (str, int)) or not re.fullmatch(r"[0-9]{1,18}", str(issue)) or int(issue) < 1):
+                raise ValueError("repository responsibility requires repository URL and issue number")
+            parts = urlsplit(repo.strip())
+            if parts.scheme.lower() not in ("https", "http") or not parts.hostname or parts.query or parts.fragment or parts.username or parts.password:
+                raise ValueError("repository must be an HTTP(S) URL without query or fragment")
+            try: host = parts.hostname.encode("idna").decode("ascii").lower()
+            except UnicodeError: raise ValueError("invalid repository hostname") from None
+            try: port = parts.port
+            except ValueError: raise ValueError("invalid repository port") from None
+            if port and port != (80 if parts.scheme.lower() == "http" else 443): host += f":{port}"
+            path = re.sub(r"/+", "/", unquote(parts.path)).strip("/").lower()
+            if path.lower().endswith(".git"): path = path[:-4]
+            if not path or any(part in (".", "..") for part in path.split("/")) or "\\" in path:
+                raise ValueError("repository path is invalid")
+            key = f"repo:{host}/{path}#issue:{int(issue)}"
+        else:
+            project, work = item.get("project"), item.get("work_id")
+            label = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}")
+            if (not isinstance(project, str) or not isinstance(work, str) or project != project.strip() or work != work.strip()
+                    or not label.fullmatch(project) or not label.fullmatch(work)):
+                raise ValueError("responsibility requires repository+issue or explicit project+work_id")
+            key = "work:" + project.casefold() + ":" + work.casefold()
+        return key, description.strip()
+
+    def list_responsibilities(self):
+        rows = self.db.execute("SELECT r.*,o.supervisor_id AS owner_id,o.generation AS owner_generation,s.lifecycle,s.revoked,s.generation AS current_generation FROM responsibilities r LEFT JOIN responsibility_owners o ON o.work_key=r.work_key LEFT JOIN supervisors s ON s.id=o.supervisor_id ORDER BY r.work_key,r.supervisor_id").fetchall()
+        return [dict(r) for r in rows]
+
+    def responsibility_inventory(self):
+        responsibilities = self.list_responsibilities()
+        conflicts = []
+        for row in responsibilities:
+            observed = row.get("lifecycle") or "orphaned"
+            if row.get("revoked") is not None: observed = "deboarded"
+            if row.get("current_generation") is not None and row["generation"] != row["current_generation"]: observed = "old_generation"
+            elif observed == "active" and self.clock() - (self.db.execute("SELECT COALESCE(heartbeat,created) FROM supervisors WHERE id=?", (row["owner_id"],)).fetchone()[0]) >= self.supervisor_stale_seconds:
+                observed = "stale"
+            if observed != "active":
+                conflicts.append({"work_key":row["work_key"],"owner":row["owner_id"],"generation":row["generation"],"state":observed,"action":"administrator review; do not claim or supervise overlapping work"})
+        return {"responsibilities": responsibilities,
+                "legacy_unmapped": [dict(r) for r in self.db.execute("SELECT supervisor_id,inventory_state,note,created FROM responsibility_legacy WHERE inventory_state='unmapped' ORDER BY supervisor_id")],
+                "legacy_reviewed": [dict(r) for r in self.db.execute("SELECT supervisor_id,inventory_state,note,created FROM responsibility_legacy WHERE inventory_state='reviewed' ORDER BY supervisor_id")],
+                "conflicts": conflicts}
+
+    def _responsibility_auth(self, supervisor_id, token, generation):
+        sup = self.db.execute("SELECT * FROM supervisors WHERE id=?", (supervisor_id,)).fetchone()
+        if (not sup or sup["revoked"] is not None or not isinstance(token,str) or
+            not hmac.compare_digest(sup["token_hash"], hashlib.sha256(token.encode()).hexdigest()) or generation != sup["generation"]):
+            raise ValueError("responsibility update authentication or generation rejected")
+        if not self._supervisor_is_live(sup, self.clock()):
+            raise ValueError("responsibility update requires an active supervisor lease")
+        return sup
+
+    def change_responsibility(self, supervisor_id: str, *, token: str, generation: int, action: str,
+                              responsibility: dict, actor: str = "supervisor"):
+        return self.change_responsibilities(supervisor_id, token=token, generation=generation,
+            changes=[{"action":action,"responsibility":responsibility}], actor=actor)[0]
+
+    def change_responsibilities(self, supervisor_id: str, *, token: str, generation: int,
+                                 changes: list[dict], actor: str = "supervisor"):
+        if not isinstance(changes, list) or not changes or not isinstance(actor, str) or not actor.strip():
+            raise ValueError("responsibility batch requires changes and actor")
+        prepared = []
+        for change in changes:
+            if not isinstance(change, dict) or change.get("action") not in ("add", "update", "remove"):
+                raise ValueError("invalid responsibility action")
+            key, desc = self.normalize_responsibility(change.get("responsibility"))
+            prepared.append((change["action"], key, desc))
+        if len({key for _, key, _ in prepared}) != len(prepared):
+            raise ValueError("duplicate responsibility key in batch")
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            sup = self._responsibility_auth(supervisor_id, token, generation)
+            now = self.clock()
+            if any(action == "add" for action, _, _ in prepared) and self.db.execute("SELECT 1 FROM responsibility_legacy WHERE inventory_state='unmapped' LIMIT 1").fetchone():
+                raise ValueError("legacy responsibility inventory requires complete administrator-reviewed backfill")
+            # Validate the whole batch and report all owner conflicts before writes.
+            conflicts = []
+            for action, key, _ in prepared:
+                owner = self.db.execute("SELECT * FROM responsibility_owners WHERE work_key=?", (key,)).fetchone()
+                if action == "add" and owner:
+                    conflicts.append(f"{key} owned by {owner['supervisor_id']} generation {owner['generation']}")
+                elif action != "add" and (not owner or owner["supervisor_id"] != supervisor_id or owner["generation"] != generation):
+                    raise ValueError(f"responsibility is not owned by this generation: {key}")
+            if conflicts: raise ValueError("responsibility conflict: " + "; ".join(conflicts))
+            for action, key, desc in prepared:
+                if action == "add":
+                    self.db.execute("INSERT INTO responsibility_owners VALUES(?,?,?,?)",(key,supervisor_id,generation,now))
+                    self.db.execute("INSERT INTO responsibilities(supervisor_id,generation,work_key,description,created,updated) VALUES(?,?,?,?,?,?)",(supervisor_id,generation,key,desc,now,now))
+                else:
+                    if action == "update": self.db.execute("UPDATE responsibilities SET description=?,updated=? WHERE supervisor_id=? AND work_key=? AND generation=?",(desc,now,supervisor_id,key,generation))
+                    else:
+                        self.db.execute("DELETE FROM responsibilities WHERE supervisor_id=? AND work_key=? AND generation=?",(supervisor_id,key,generation))
+                        self.db.execute("DELETE FROM responsibility_owners WHERE work_key=? AND supervisor_id=? AND generation=?",(key,supervisor_id,generation))
+                self.db.execute("INSERT INTO responsibility_history(work_key,supervisor_id,generation,action,description,actor,at) VALUES(?,?,?,?,?,?,?)",(key,supervisor_id,generation,action,desc,actor.strip(),now))
+                self._audit("responsibility_"+action,supervisor_id,{"work_key":key,"generation":generation,"actor":actor.strip()})
+            self.db.execute("COMMIT")
+            return [{"work_key":key,"action":action,"supervisor_id":supervisor_id,"generation":generation} for action,key,_ in prepared]
+        except Exception:
+            if self.db.in_transaction: self.db.execute("ROLLBACK")
+            raise
+
+    def transfer_responsibility(self, work_key: str, target_id: str, *, expected_owner: str, expected_generation: int, actor: str):
+        """Explicit trusted-local recovery/transfer, retaining an immutable history record."""
+        if not isinstance(actor, str) or not actor.strip(): raise ValueError("transfer requires an authorized actor label")
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            owner = self.db.execute("SELECT * FROM responsibility_owners WHERE work_key=?",(work_key,)).fetchone()
+            target = self.db.execute("SELECT * FROM supervisors WHERE id=?",(target_id,)).fetchone()
+            prior = self.db.execute("SELECT * FROM supervisors WHERE id=?",(expected_owner,)).fetchone()
+            if not owner or owner["supervisor_id"] != expected_owner or owner["generation"] != expected_generation: raise ValueError("stale responsibility owner fence")
+            now=self.clock()
+            if not prior or self._supervisor_is_live(prior, now, allow_recovery=True): raise ValueError("responsibility owner can still renew its lease")
+            if not target or not self._supervisor_is_live(target, now): raise ValueError("transfer target must have an active lease")
+            if prior["project_id"] != target["project_id"]: raise ValueError("responsibility transfer must stay within the registered project")
+            old = self.db.execute("SELECT description FROM responsibilities WHERE supervisor_id=? AND work_key=? AND generation=?",(expected_owner,work_key,expected_generation)).fetchone()
+            desc=old["description"] if old else "recovered legacy responsibility"
+            self.db.execute("DELETE FROM responsibilities WHERE supervisor_id=? AND work_key=? AND generation=?",(expected_owner,work_key,expected_generation))
+            self.db.execute("UPDATE responsibility_owners SET supervisor_id=?,generation=?,assigned=? WHERE work_key=? AND supervisor_id=? AND generation=?",(target_id,target["generation"],now,work_key,expected_owner,expected_generation))
+            self.db.execute("INSERT INTO responsibilities(supervisor_id,generation,work_key,description,created,updated) VALUES(?,?,?,?,?,?)",(target_id,target["generation"],work_key,desc,now,now))
+            self.db.execute("INSERT INTO responsibility_history(work_key,supervisor_id,generation,action,description,actor,at) VALUES(?,?,?,'transfer',?,?,?)",(work_key,target_id,target["generation"],desc,actor,now))
+            self._audit("responsibility_transferred",work_key,{"from":expected_owner,"from_generation":expected_generation,"to":target_id,"to_generation":target["generation"],"actor":actor})
+            self.db.execute("COMMIT"); return {"work_key":work_key,"from":expected_owner,"to":target_id,"generation":target["generation"]}
+        except Exception:
+            if self.db.in_transaction: self.db.execute("ROLLBACK")
+            raise
 
     def list_supervisors(self):
         return [self._supervisor_view(r) for r in self.db.execute("SELECT * FROM supervisors ORDER BY id")]
@@ -382,6 +594,10 @@ class Engine:
             elif age >= self.supervisor_inactive_seconds: result["observed_lifecycle"] = "inactive"
             elif age >= self.supervisor_stale_seconds: result["observed_lifecycle"] = "stale"
         result.pop("token_hash", None)
+        result["responsibilities"] = [dict(r) for r in self.db.execute(
+            "SELECT work_key,description,generation FROM responsibilities WHERE supervisor_id=? ORDER BY work_key", (result["id"],))]
+        legacy = self.db.execute("SELECT inventory_state FROM responsibility_legacy WHERE supervisor_id=?", (result["id"],)).fetchone()
+        result["responsibility_inventory"] = legacy[0] if legacy else "declared"
         return result
 
     def _supervisor_is_live(self, row, now: float, *, allow_recovery: bool = False) -> bool:
@@ -442,9 +658,15 @@ class Engine:
                 raise ValueError("supervisor has unfinished owned tasks or pending approvals")
             now=self.clock(); generation=row["generation"]
             if action == "takeover":
+                old_generation = generation
                 generation += 1
                 lifecycle="active"
                 self.db.execute("UPDATE supervisors SET generation=?,token_hash=?,heartbeat=?,lifecycle=?,lifecycle_since=? WHERE id=?",(generation,token_hash,now,lifecycle,now,supervisor_id))
+                owned = self.db.execute("SELECT work_key,description FROM responsibilities WHERE supervisor_id=? AND generation=?", (supervisor_id,old_generation)).fetchall()
+                self.db.execute("UPDATE responsibilities SET generation=?,updated=? WHERE supervisor_id=? AND generation=?", (generation,now,supervisor_id,old_generation))
+                self.db.execute("UPDATE responsibility_owners SET generation=?,assigned=? WHERE supervisor_id=? AND generation=?", (generation,now,supervisor_id,old_generation))
+                for item in owned:
+                    self.db.execute("INSERT INTO responsibility_history(work_key,supervisor_id,generation,action,description,actor,at) VALUES(?,?,?,'generation_rollover',?,'local-operator',?)", (item["work_key"],supervisor_id,generation,item["description"],now))
                 # Running work is ambiguous across ownership transfer; hold it for inspection.
                 self._hold_supervisor_tasks(supervisor_id, now, "supervisor takeover requires in-flight review")
                 self._hold_ready_supervisor_tasks(supervisor_id, now, "supervisor generation changed; explicit reassignment required")
@@ -674,7 +896,7 @@ class Engine:
                 self.db.execute("INSERT INTO consumed_receipts(token_id,event_id,consumed) VALUES(?,?,?)", (receipt["token_id"], event_id, self.clock()))
                 self.db.execute("UPDATE supervisors SET heartbeat=? WHERE id=? AND generation=?", (self.clock(), supervisor_id, sup["generation"]))
                 self.db.execute("INSERT INTO supervisor_routes VALUES(?,?,?)", (supervisor_id, event_id, self.clock()))
-                self._audit("receipt_consumed", event_id, {"actor": "trusted-local-native-bridge", "event_type": row["event_type"]})
+                self._audit("receipt_consumed", event_id, {"actor": "trusted-local-receipt", "event_type": row["event_type"]})
                 self._audit("supervisor_event_routed", supervisor_id, {"event_id": event_id, "event_type": row["event_type"]})
                 self.db.execute("COMMIT")
                 result = dict(row); result["payload"] = json.loads(result["payload"]); result.pop("project_id", None)
@@ -830,13 +1052,15 @@ class Engine:
             if own_tx and self.db.in_transaction: self.db.execute("ROLLBACK")
             raise
 
-    def ingest_event(self, event_id: str, task_id: str, kind: str, payload: dict[str, Any] | None = None) -> bool:
+    def ingest_event(self, event_id: str, task_id: str, kind: str, payload: dict[str, Any] | None = None,
+                     *, reconcile: bool = True) -> bool:
         with self._lock:
-            return self._ingest_event(event_id, task_id, kind, payload)
+            return self._ingest_event(event_id, task_id, kind, payload, reconcile=reconcile)
 
-    def _ingest_event(self, event_id: str, task_id: str, kind: str, payload: dict[str, Any] | None = None) -> bool:
+    def _ingest_event(self, event_id: str, task_id: str, kind: str, payload: dict[str, Any] | None = None,
+                      *, reconcile: bool = True) -> bool:
         if kind not in ("completed", "failed"): raise ValueError("event kind must be completed or failed")
-        if not event_id: raise ValueError("event id is required")
+        if not isinstance(event_id, str) or not event_id or len(event_id) > 193: raise ValueError("event id must be 1..193 characters")
         payload = payload or {}
         if not isinstance(payload, dict): raise ValueError("event payload must be an object")
         if len(json.dumps(payload, sort_keys=True).encode("utf-8")) > self.MAX_EVENT_BYTES:
@@ -925,7 +1149,7 @@ class Engine:
                 # Routine worker progress stays internal. Only escalations,
                 # explicit stop decisions, or explicitly supervisor-required
                 # completions are eligible for external notification.
-                notify = (kind == "failed" or decision in ("stop", "needs_review")
+                notify = (task["supervisor_id"] is not None or kind == "failed" or decision in ("stop", "needs_review")
                           or payload.get("supervisor_required") is True)
                 if notify:
                     event_type = "worker.escalation" if kind == "failed" or decision == "needs_review" else "worker.supervisor_decision"
@@ -936,10 +1160,14 @@ class Engine:
             self.db.execute("COMMIT")
         except Exception:
             self.db.execute("ROLLBACK"); raise
-        self.reconcile()
+        # Stale callbacks are recorded for audit but must not wake reconciliation
+        # (which could launch unrelated eligible work). Only an exact current
+        # callback can trigger the normal handoff path.
+        if accepted and reconcile:
+            self.reconcile()
         # Terminal callbacks never authorize deletion. The operator must record
         # exact-attempt inactivity evidence, then request cleanup explicitly.
-        return True
+        return accepted
 
     def consume_receipt(self, event_id: str, token_id: str, *, expected_type: str, actor: str = "local-receipt") -> dict[str, Any]:
         """Resolve an authenticated receipt against authoritative local event data, once."""

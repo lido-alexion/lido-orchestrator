@@ -31,7 +31,7 @@ class SupervisorLifecycleTests(unittest.TestCase):
             try:
                 engine.register_project("project",tmp)
                 old="a"*48
-                engine.register_supervisor("old","project","old-worker",token_hash=hashlib.sha256(old.encode()).hexdigest())
+                engine.register_supervisor("old","project","old-worker",token_hash=hashlib.sha256(old.encode()).hexdigest(), responsibilities=[{"project":"project","work_id":'fixture-old',"description":"Synthetic lifecycle fixture"}])
                 pending=engine.submit("project","pending work",supervisor_id="old")
                 approved=engine.submit("project","formerly approved work",approval_required=False,supervisor_id="old")
                 engine.supervisor_lifecycle("old",action="takeover",actor="trusted-local",token_hash=hashlib.sha256(("b"*48).encode()).hexdigest())
@@ -42,7 +42,7 @@ class SupervisorLifecycleTests(unittest.TestCase):
                 self.assertEqual("awaiting_approval",adopted_approved["status"])
                 self.assertEqual(1,adopted_approved["approval_required"])
                 with self.assertRaises(ValueError): engine.supervisor_heartbeat("old",token=old,generation=1)
-                self.assertTrue(engine.ingest_event("old-callback",approved,"completed",{"attempt":1,"decision":"stop"}))
+                self.assertFalse(engine.ingest_event("old-callback",approved,"completed",{"attempt":1,"decision":"stop"}))
                 self.assertEqual("awaiting_approval",engine.get_task(approved)["status"])
                 engine.approve(pending,actor="reviewer")
                 engine.approve(approved,actor="reviewer")
@@ -62,10 +62,10 @@ class SupervisorLifecycleTests(unittest.TestCase):
             second=None
             try:
                 first.register_project("project",tmp)
-                first.register_supervisor("retired","project","old",token_hash=hashlib.sha256(("a"*48).encode()).hexdigest())
+                first.register_supervisor("retired","project","old",token_hash=hashlib.sha256(("a"*48).encode()).hexdigest(), responsibilities=[{"project":"project","work_id":'fixture-retired',"description":"Synthetic lifecycle fixture"}])
                 task=first.submit("project","replacement task",supervisor_id="retired")
                 first.supervisor_lifecycle("retired",action="deboard",actor="trusted-local")
-                first.register_supervisor("replacement","project","new",token_hash=hashlib.sha256(("b"*48).encode()).hexdigest())
+                first.register_supervisor("replacement","project","new",token_hash=hashlib.sha256(("b"*48).encode()).hexdigest(), responsibilities=[{"project":"project","work_id":'fixture-replacement',"description":"Synthetic lifecycle fixture"}])
                 second=Engine(path,dry_run=False,worker=Worker(),supervisor_stale_seconds=10,supervisor_inactive_seconds=20,supervisor_orphan_seconds=40)
                 outcomes=[]
                 def adopt(engine):
@@ -98,10 +98,10 @@ class SupervisorLifecycleTests(unittest.TestCase):
             second=third=None
             try:
                 first.register_project("project",tmp)
-                first.register_supervisor("old","project","old",token_hash=hashlib.sha256(("a"*48).encode()).hexdigest())
+                first.register_supervisor("old","project","old",token_hash=hashlib.sha256(("a"*48).encode()).hexdigest(), responsibilities=[{"project":"project","work_id":'fixture-old',"description":"Synthetic lifecycle fixture"}])
                 task=first.submit("project","handoff candidate",supervisor_id="old")
                 for sid,key in (("replacement-a","b"),("replacement-b","c")):
-                    first.register_supervisor(sid,"project",sid,token_hash=hashlib.sha256((key*48).encode()).hexdigest())
+                    first.register_supervisor(sid,"project",sid,token_hash=hashlib.sha256((key*48).encode()).hexdigest(), responsibilities=[{"project":"project","work_id":f"fixture-{sid}","description":"Synthetic lifecycle fixture"}])
                 with self.assertRaisesRegex(ValueError,"prior owner is active"):
                     first.adopt_supervisor_task(task,"replacement-a",actor="operator")
                 first.supervisor_lifecycle("old",action="deboard",actor="operator")
@@ -140,8 +140,8 @@ class SupervisorLifecycleTests(unittest.TestCase):
             engine=Engine(Path(tmp)/"state.sqlite",dry_run=False,worker=Worker())
             try:
                 engine.register_project("project",tmp)
-                engine.register_supervisor("old","project","old",token_hash=hashlib.sha256(("a"*48).encode()).hexdigest())
-                engine.register_supervisor("new","project","new",token_hash=hashlib.sha256(("b"*48).encode()).hexdigest())
+                engine.register_supervisor("old","project","old",token_hash=hashlib.sha256(("a"*48).encode()).hexdigest(), responsibilities=[{"project":"project","work_id":'fixture-old',"description":"Synthetic lifecycle fixture"}])
+                engine.register_supervisor("new","project","new",token_hash=hashlib.sha256(("b"*48).encode()).hexdigest(), responsibilities=[{"project":"project","work_id":'fixture-new',"description":"Synthetic lifecycle fixture"}])
                 parent=engine.submit("project","ambiguous",approval_required=False,supervisor_id="old")
                 child=engine.submit("project","dependent")
                 # Model a legacy/inconsistent pending dependency. The API will
@@ -163,7 +163,7 @@ class SupervisorLifecycleTests(unittest.TestCase):
             engine=Engine(Path(tmp)/"state.sqlite",dry_run=False,worker=Worker())
             try:
                 engine.register_project("project",tmp)
-                engine.register_supervisor("old","project","old",token_hash=hashlib.sha256(("a"*48).encode()).hexdigest())
+                engine.register_supervisor("old","project","old",token_hash=hashlib.sha256(("a"*48).encode()).hexdigest(), responsibilities=[{"project":"project","work_id":'fixture-old',"description":"Synthetic lifecycle fixture"}])
                 root=engine.submit("project","pending root",supervisor_id="old")
                 child=engine.submit("project","synthetic dependent")
                 engine.db.execute("UPDATE tasks SET parent_task_id=? WHERE id=?",(root,child))
@@ -196,7 +196,7 @@ class SupervisorLifecycleTests(unittest.TestCase):
                 tasks={}
                 for key in ("a","b"):
                     sid="sup-"+key
-                    engine.register_supervisor(sid,"shared","fake-"+key,token_hash=hashlib.sha256(tokens[key].encode()).hexdigest())
+                    engine.register_supervisor(sid,"shared","fake-"+key,token_hash=hashlib.sha256(tokens[key].encode()).hexdigest(), responsibilities=[{"project":"project","work_id":f"fixture-{sid}","description":"Synthetic lifecycle fixture"}])
                     engine.bind_supervisor_recipient(sid,recipients[key],actor="fixture trusted-local")
                     tasks[key]=engine.submit("shared","fake task "+key,approval_required=False,supervisor_id=sid)
                 in_flight=engine.submit("shared","fake in-flight",approval_required=False,supervisor_id="sup-a")
@@ -221,6 +221,7 @@ class SupervisorLifecycleTests(unittest.TestCase):
                 engine.unbind_supervisor_recipient(recipients["a"],actor="fixture trusted-local")
                 with self.assertRaises(ValueError): engine.supervisor_heartbeat("sup-a",token=tokens["a"],generation=1)
                 engine.ingest_event("late-event",in_flight,"completed",{"attempt":1,"decision":"stop"})
+                engine.reconcile()
                 self.assertEqual("needs_review",engine.get_task(in_flight)["status"])
                 engine.reconcile()
                 self.assertEqual("needs_review",engine.get_task(in_flight)["status"])
@@ -249,7 +250,7 @@ class SupervisorLifecycleTests(unittest.TestCase):
             try:
                 engine.register_project("project", tmp)
                 engine.register_supervisor("sup", "project", "worker-label",
-                    token_hash=hashlib.sha256(("a" * 48).encode()).hexdigest())
+                    token_hash=hashlib.sha256(("a" * 48).encode()).hexdigest(), responsibilities=[{"project":"project","work_id":'fixture-sup',"description":"Synthetic lifecycle fixture"}])
                 task = engine.submit("project", "in flight", approval_required=False, supervisor_id="sup")
                 engine.reconcile()
                 engine.supervisor_lifecycle("sup", action="deboard", actor="test")
@@ -266,7 +267,7 @@ class SupervisorLifecycleTests(unittest.TestCase):
                 engine.register_project("project", tmp)
                 token = "a" * 48
                 engine.register_supervisor("sup", "project", "worker-label",
-                    token_hash=hashlib.sha256(token.encode()).hexdigest())
+                    token_hash=hashlib.sha256(token.encode()).hexdigest(), responsibilities=[{"project":"project","work_id":'fixture-sup',"description":"Synthetic lifecycle fixture"}])
                 task = engine.submit("project", "pending approval", supervisor_id="sup")
                 ready = engine.submit("project", "approved but held", approval_required=False, supervisor_id="sup")
                 engine.supervisor_lifecycle("sup", action="suspend", actor="test")
@@ -308,7 +309,7 @@ class SupervisorLifecycleTests(unittest.TestCase):
                 engine.register_project("project", tmp)
                 old, new = "a" * 48, "b" * 48
                 engine.register_supervisor("sup", "project", "worker-label",
-                    token_hash=hashlib.sha256(old.encode()).hexdigest())
+                    token_hash=hashlib.sha256(old.encode()).hexdigest(), responsibilities=[{"project":"project","work_id":'fixture-sup',"description":"Synthetic lifecycle fixture"}])
                 task = engine.submit("project", "owned", supervisor_id="sup")
                 self.assertEqual("sup", engine.db.execute("SELECT supervisor_id FROM tasks WHERE id=?", (task,)).fetchone()[0])
                 now[0] += 11

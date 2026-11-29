@@ -16,6 +16,8 @@ The locally installed command is `lido`; source checkout examples can use `pytho
 
 There is no native provider event listener, mailbox reader, same-chat wake, or external supervisor scheduler in this package. Keep the external supervisor on its existing manual or hourly trigger. At each trigger, it should run the protocol's full inspect/evaluate/decide/act/verify/record cycle, inspect authoritative local state through the CLI, and report pending work and its owner. Do not describe a local `serve` loop as an external wake or heartbeat.
 
+The local callback path can explicitly send the exact scoped outbox notification during one `reconcile --codex --enable-smtp --smtp-config FILE --receipt-key-file FILE` invocation, with `LIDO_ENABLE_CODEX=1`. It records the worker result first, attempts that event's SMTP delivery before dependent-work reconciliation, and leaves transport failures for the SMTP-only retry command. Duplicate, stale, and unknown callbacks do not notify or reconcile. A returned receipt can be authenticated with `supervisor receive` and the route/receipt tokens on stdin; it only records an authoritative route and does not approve or dispatch a task. This local bridge does not receive provider events or wake a provider conversation.
+
 An operator may schedule a trusted local command such as `lido --db /private/path/state.sqlite3 reconcile` to perform local reconciliation. Use the same database for all local invocations. The default invocation remains dry-run; actual Codex dispatch is a separate explicit opt-in and must not be added to a timer or service without independent review and approval. Do not run overlapping provider/manual actions against a pilot database. SQLite fences concurrent claims, but a previously attempted or ambiguous task is never a safe duplicate-dispatch candidate.
 
 ## Bounded non-production Codex pilot plan
@@ -86,7 +88,7 @@ Passing synthetic checks establish orchestration and documentation behavior only
 
 ## Current limits and next steps
 
-- Native event integration and external supervisor scheduling are unavailable. Continue manual/hourly triggers and record this limitation.
+- Native event integration and external supervisor scheduling are unavailable. The provider event-source discovery attempt returned 404; do not guess endpoints. Continue manual/hourly triggers until documentation/account UI and an independently approved same-chat/wrong-chat pilot verify a supported provider trigger.
 - Codex dispatch is read-only opt-in and uses Codex's configured CLI authentication. It is not an isolation guarantee enforced by Lido.
 - Writable Codex execution, OS containment, descendant quiescence, hard resource quotas, automatic ambiguous-resource termination, and process-backed cleanup are unsupported and out of this launch milestone.
 - No external action, deployment, service activation, publication, or production change is part of this guide.
