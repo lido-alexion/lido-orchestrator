@@ -6,6 +6,9 @@ from .engine import Engine
 from .codex_worker import CodexWorker
 from .smtp_delivery import SMTPOutboxAdapter, load_config, load_receipt_key, verify_receipt
 from . import resource_cleanup
+from .release_coordinator import ReleaseCoordinator
+from .provider_observation import GitHubReadOnlyObservationAdapter
+from .github_transport import GitHubReadOnlyTransport
 
 
 def _new_session_id() -> str:
@@ -13,6 +16,22 @@ def _new_session_id() -> str:
         return str(uuid.uuid4())
     except BaseException:
         return "unavailable"
+
+
+def _json_input(value: str, *, limit: int, label: str) -> str:
+    """Accept inline JSON or a bounded local @file capture; never fetch data."""
+    if not value.startswith("@"):
+        if len(value.encode()) > limit:
+            raise ValueError(f"{label} exceeds its size limit")
+        return value
+    path = value[1:]
+    if not path:
+        raise ValueError(f"{label} @file path is empty")
+    with open(path, "rb") as stream:
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"{label} exceeds its size limit")
+    return data.decode("utf-8")
 
 
 def _reconcile_cycle(engine, *, source: str, session_id: str, cycle: int) -> list[str]:
@@ -116,6 +135,35 @@ def main(argv=None):
     a=sub.add_parser("worker-resource-authorize",help="separately authorize disposal after preservation review"); a.add_argument("task_id"); a.add_argument("attempt",type=int); a.add_argument("generation",type=int); a.add_argument("--evidence",required=True)
     a=sub.add_parser("worker-resource-cleanup",help="inspect or clean resources explicitly owned by a task"); a.add_argument("task_id"); a.add_argument("--execute",action="store_true",help="perform cleanup; default is dry-run"); a.add_argument("--retry",action="store_true"); a.add_argument("--retention-days",type=int); a.add_argument("--max-bytes",type=int)
     a=sub.add_parser("worker-resource-policy",help="persist cleanup retention and byte limits"); a.add_argument("--retention-days",type=int,required=True); a.add_argument("--max-bytes",type=int,required=True)
+    rel=sub.add_parser("release",help="inspect or explicitly enable shadow release coordination"); rs=rel.add_subparsers(dest="release_cmd",required=True)
+    a=rs.add_parser("enqueue"); a.add_argument("idempotency_key"); a.add_argument("payload",help="JSON object including domains"); a.add_argument("--priority",type=int,default=0); a.add_argument("--dependency",action="append",default=[]); a.add_argument("--hold")
+    a=rs.add_parser("claim"); a.add_argument("owner"); a.add_argument("--domain",action="append",required=True); a.add_argument("--generation",type=int,default=1); a.add_argument("--enable-shadow",action="store_true",help="enable local shadow queue claim; no external action; requires current supervisor token on stdin")
+    a=rs.add_parser("heartbeat"); a.add_argument("item_id"); a.add_argument("owner"); a.add_argument("generation",type=int); a.add_argument("--enable-shadow",action="store_true")
+    a=rs.add_parser("intent"); a.add_argument("item_id"); a.add_argument("owner"); a.add_argument("generation",type=int); a.add_argument("operation"); a.add_argument("request",help="exact operation request JSON object"); a.add_argument("--enable-shadow",action="store_true")
+    a=rs.add_parser("evidence",help="record evidence for a generic operation; fixture and synthetic outcomes use typed methods"); a.add_argument("item_id"); a.add_argument("owner"); a.add_argument("generation",type=int); a.add_argument("kind"); a.add_argument("issuer"); a.add_argument("exact_sha"); a.add_argument("policy_version"); a.add_argument("intent_id"); a.add_argument("body",help="generic operation evidence JSON object; cannot terminalize typed fixture work"); a.add_argument("--enable-shadow",action="store_true")
+    a=rs.add_parser("resolve"); a.add_argument("item_id"); a.add_argument("owner"); a.add_argument("generation",type=int); a.add_argument("state",choices=["accepted","failed","needs_review"]); a.add_argument("--evidence-id"); a.add_argument("--enable-shadow",action="store_true")
+    a=rs.add_parser("synthetic"); a.add_argument("item_id"); a.add_argument("owner"); a.add_argument("generation",type=int); a.add_argument("--enable-shadow",action="store_true",help="explicitly run the local deterministic synthetic lifecycle"); a.add_argument("--crash-at",choices=["before_merge","after_merge","during_deployment","after_deployment","after_acceptance"]); a.add_argument("--external-merge",action="store_true"); a.add_argument("--fail-deployment",action="store_true"); a.add_argument("--fail-acceptance",action="store_true"); a.add_argument("--ambiguous-deployment",action="store_true")
+    a=rs.add_parser("recover"); a.add_argument("item_id"); a.add_argument("--actor",required=True); a.add_argument("--reason",required=True); a.add_argument("--quiescent",action="store_true"); a.add_argument("--evidence-id",required=True); a.add_argument("--outcome",choices=["accepted","failed"],required=True)
+    a=rs.add_parser("hold"); a.add_argument("item_id"); a.add_argument("--actor",required=True); a.add_argument("--reason",help="set a hold; omit to release an existing hold")
+    a=rs.add_parser("policy"); a.add_argument("project_id"); a.add_argument("version",help="immutable policy snapshot label"); a.add_argument("--domain",action="append",required=True); a.add_argument("--required-check",action="append"); a.add_argument("--required-approvals",type=int,default=1); a.add_argument("--required-acceptance",action="append"); a.add_argument("--actor",required=True)
+    a=rs.add_parser("inspect"); a.add_argument("item_id")
+    a=rs.add_parser("history"); a.add_argument("item_id")
+    a=rs.add_parser("prioritize"); a.add_argument("item_id"); a.add_argument("priority",type=int); a.add_argument("--actor",required=True)
+    a=rs.add_parser("suspend"); a.add_argument("item_id"); a.add_argument("--actor",required=True); a.add_argument("--reason",required=True)
+    a=rs.add_parser("resume"); a.add_argument("item_id"); a.add_argument("--actor",required=True)
+    a=rs.add_parser("cancel"); a.add_argument("item_id"); a.add_argument("--actor",required=True); a.add_argument("--reason",required=True)
+    a=rs.add_parser("retry"); a.add_argument("item_id"); a.add_argument("--actor",required=True); a.add_argument("--reason",required=True)
+    rs.add_parser("list")
+    rs.add_parser("metrics",help="inspect bounded local release queue and timer metrics")
+    a=rs.add_parser("event-source",help="enroll an explicitly scoped fixture event source"); a.add_argument("source_id"); a.add_argument("project_id"); a.add_argument("--actor",required=True); a.add_argument("--enable-shadow",action="store_true")
+    a=rs.add_parser("poll",help="process caller-supplied fixture snapshots only; performs no provider fetch"); a.add_argument("fixtures",help="JSON array of fixture observations (maximum 64 KiB)"); a.add_argument("--source",required=True); a.add_argument("--owner",required=True); a.add_argument("--generation",type=int,required=True); a.add_argument("--limit",type=int,default=20); a.add_argument("--enable-shadow",action="store_true"); a.add_argument("--fixture-only",action="store_true",required=True)
+    a=rs.add_parser("tick",help="run one bounded local dry-run reconciliation pass; no provider fetch"); a.add_argument("--fallback-seconds",type=int,default=300)
+    a=rs.add_parser("drive",help="run bounded local dry-run reconciliation passes; no provider fetch"); a.add_argument("--passes",type=int,default=1); a.add_argument("--limit",type=int,default=100); a.add_argument("--fallback-seconds",type=int,default=300)
+    a=rs.add_parser("schedule",help="run bounded restart-deduplicated local dry-run ticks; sleeps at fallback cadence"); a.add_argument("trigger_type",choices=["manual","event","poll"]); a.add_argument("trigger_id"); a.add_argument("--ticks",type=int,default=1); a.add_argument("--limit",type=int,default=100); a.add_argument("--fallback-seconds",type=int,default=300)
+    a=rs.add_parser("observe",help="evaluate a local captured GET map as advisory JSON; never accesses the network"); a.add_argument("expected",help="inline JSON or @local-file expected identity and policy"); a.add_argument("fixtures",help="inline JSON or @local-file object mapping GET paths to captured responses"); a.add_argument("--fixture-only",action="store_true",required=True)
+    a=rs.add_parser("live-observe",help="explicit bounded read-only GitHub GET observation; injected token on stdin; advisory only"); a.add_argument("expected",help="inline JSON or @local-file exact item/PR/run identity and local policy"); a.add_argument("--enable-read-only-provider",action="store_true",help="explicitly enable read-only GitHub GETs for this invocation"); a.add_argument("--timeout-seconds",type=float,default=30); a.add_argument("--max-pages",type=int,default=10); a.add_argument("--max-items",type=int,default=1000); a.add_argument("--capture",action="store_true",help="persist sanitized advisory summary to the separate observation ledger"); a.add_argument("--enable-shadow",action="store_true",help="explicitly enable local advisory capture"); a.add_argument("--source",default="github-rest"); a.add_argument("--observer",default="local-operator")
+    a=rs.add_parser("observe-schedule",help="explicit bounded recurring read-only GitHub observation; durable advisory receipts; no service"); a.add_argument("expected",help="@local-file or inline exact immutable item/PR/run identities and local policy"); a.add_argument("schedule_id",help="stable operator-chosen ID reused to resume/deduplicate this bounded schedule"); a.add_argument("--ticks",type=int,default=1); a.add_argument("--limit",type=int,default=100); a.add_argument("--fallback-seconds",type=int,default=300); a.add_argument("--enable-read-only-provider",action="store_true",help="explicitly enable GitHub GET requests"); a.add_argument("--enable-shadow",action="store_true",help="explicitly enable durable local advisory captures"); a.add_argument("--timeout-seconds",type=float,default=30); a.add_argument("--max-pages",type=int,default=10); a.add_argument("--max-items",type=int,default=1000); a.add_argument("--source",default="github-rest"); a.add_argument("--observer",default="local-operator")
+    a=rs.add_parser("capture",help="ingest a bounded connector capture with explicit provenance; no provider fetch"); a.add_argument("expected",help="inline JSON or @local-file expected identity and policy"); a.add_argument("fixtures",help="inline JSON or @local-file captured GET response map"); a.add_argument("--source",required=True); a.add_argument("--observer",required=True); a.add_argument("--captured-at",required=True); a.add_argument("--authentication",choices=["operator_asserted_read_only","fixture","inaccessible","unknown"],required=True); a.add_argument("--enable-shadow",action="store_true"); a.add_argument("--fixture-only",action="store_true",required=True)
     args=p.parse_args(argv)
     if not 1 <= args.supervisor_stale_seconds <= args.supervisor_inactive_seconds <= args.supervisor_orphan_seconds <= 31536000:
         p.error("supervisor lease thresholds must be positive, ordered, and at most one year")
@@ -130,6 +178,8 @@ def main(argv=None):
         notifier = SMTPOutboxAdapter  # Constructed once Engine is available.
     elif args.cmd == "reconcile" and (args.smtp_config or args.receipt_key_file):
         p.error("SMTP configuration requires --enable-smtp")
+    if args.cmd=="release" and args.release_cmd=="observe-schedule" and args.fallback_seconds!=300:
+        p.error("read-only provider observation cadence is fixed at the documented 300-second fallback")
     worker=CodexWorker(enabled=True,
         event_sink=lambda eid,tid,kind,payload: _worker_event(engine, notifier, eid,tid,kind,payload),
         resource_register=lambda tid,kind,path,root: engine.own_worker_resource(tid,kind,path,root),
@@ -145,7 +195,125 @@ def main(argv=None):
         notifier = notifier(engine, config)
     try:
         if args.cmd=="register-project": engine.register_project(args.project_id,args.root,read_only=not args.writable); out={"registered":args.project_id}
-        elif args.cmd=="info": out={"commands":["supervisor register|list|responsibilities|responsibility-backfill|responsibility|responsibility-batch|responsibility-history|responsibility-transfer|status|heartbeat|lifecycle|adopt|dispose|reap|unregister|route|receive|bind-recipient|unbind-recipient","register-project","submit","approve","status","reconcile","serve","smtp-deliver","verify-receipt","worker-resource-verify","worker-resource-authorize","worker-resource-cleanup","worker-resource-policy"],"defaults":{"dispatch":"disabled unless explicitly opted in","approval":"required","network_listener":False,"responsibility_claims":"atomic; CLI and Engine registration require declarations; complete admin-reviewed legacy backfill gates all new claims","worker_resource_cleanup":"dry-run; --execute required for explicit deletion","automatic_worker_cleanup":"disabled unless --automatic-worker-cleanup is set; process_free attempts only","supervisor_lease_stale_seconds":args.supervisor_stale_seconds,"supervisor_inactive_seconds":args.supervisor_inactive_seconds,"supervisor_orphan_seconds":args.supervisor_orphan_seconds}}
+        elif args.cmd=="info": out={"commands":["supervisor register|list|responsibilities|responsibility-backfill|responsibility|responsibility-batch|responsibility-history|responsibility-transfer|status|heartbeat|lifecycle|adopt|dispose|reap|unregister|route|receive|bind-recipient|unbind-recipient","release enqueue|claim|heartbeat|intent|evidence|resolve|synthetic|recover|hold|policy|event-source|poll|tick|drive|schedule|observe|live-observe|observe-schedule|capture|list|inspect|history|prioritize|suspend|resume|cancel|retry|metrics","register-project","submit","approve","status","reconcile","serve","smtp-deliver","verify-receipt","worker-resource-verify","worker-resource-authorize","worker-resource-cleanup","worker-resource-policy"],"defaults":{"dispatch":"disabled unless explicitly opted in","release_claim":"disabled unless --enable-shadow; local SQLite only","release_synthetic":"disabled unless --enable-shadow; deterministic local fixture only","release_poll":"disabled unless --enable-shadow and --fixture-only; caller-supplied JSON only; no fetcher","release_observe":"mocked GitHub REST GET fixture only; advisory; no network","release_live_observe":"disabled unless --enable-read-only-provider; operator token on stdin; bounded GET-only to api.github.com; advisory","release_observation_schedule":"disabled unless --enable-read-only-provider and --enable-shadow; supplied token on stdin; bounded 1..100 tick GET-only schedule at 300 seconds; restart-deduplicated advisory captures; no service","release_capture":"disabled unless --enable-shadow; sanitized local summary only","release_retry":"never-attempted cancelled items only","approval":"required","network_listener":False,"responsibility_claims":"atomic; CLI and Engine registration require declarations; complete admin-reviewed legacy backfill gates all new claims","worker_resource_cleanup":"dry-run; --execute required for explicit deletion","automatic_worker_cleanup":"disabled unless --automatic-worker-cleanup is set; process_free attempts only","supervisor_lease_stale_seconds":args.supervisor_stale_seconds,"supervisor_inactive_seconds":args.supervisor_inactive_seconds,"supervisor_orphan_seconds":args.supervisor_orphan_seconds}}
+        elif args.cmd=="release":
+            coordinator=ReleaseCoordinator(engine.db, clock=engine.clock, enabled=getattr(args,"enable_shadow",False), supervisor_engine=engine,
+                                           fallback_seconds=getattr(args,"fallback_seconds",300))
+            if args.release_cmd=="enqueue":
+                payload=json.loads(args.payload)
+                if not isinstance(payload,dict): raise ValueError("payload must be a JSON object")
+                out={"item_id":coordinator.enqueue(args.idempotency_key,payload,priority=args.priority,dependencies=args.dependency,hold_reason=args.hold),"mode":"shadow"}
+            elif args.release_cmd=="claim":
+                token=sys.stdin.readline(1026).strip() if args.enable_shadow else None
+                if args.enable_shadow and (not token or len(token) >= 1025): raise ValueError("current supervisor token is required on stdin")
+                out={"item_id":coordinator.claim(args.owner,args.domain,generation=args.generation,token=token),"mode":"shadow" if args.enable_shadow else "disabled"}
+            elif args.release_cmd in {"heartbeat","intent","evidence","resolve","synthetic"}:
+                if not getattr(args,"enable_shadow",False): raise ValueError("release owner action requires --enable-shadow")
+                token=sys.stdin.readline(1026).strip()
+                if not token or len(token) >= 1025: raise ValueError("current supervisor token is required on stdin")
+                if args.release_cmd=="synthetic":
+                    if not args.enable_shadow: raise ValueError("synthetic lifecycle requires --enable-shadow")
+                    out=coordinator.run_synthetic_lifecycle(args.item_id,args.owner,args.generation,token=token,crash_at=args.crash_at,external_merge=args.external_merge,fail_deployment=args.fail_deployment,fail_acceptance=args.fail_acceptance,ambiguous_deployment=args.ambiguous_deployment)
+                elif args.release_cmd=="heartbeat": coordinator.heartbeat(args.item_id,args.owner,args.generation,token=token); out={"heartbeat":args.item_id}
+                elif args.release_cmd=="intent":
+                    request=json.loads(args.request)
+                    if not isinstance(request,dict): raise ValueError("operation request must be a JSON object")
+                    out={"intent_id":coordinator.create_external_intent(args.item_id,args.owner,args.generation,args.operation,request,token=token)}
+                elif args.release_cmd=="evidence":
+                    body=json.loads(args.body)
+                    if not isinstance(body,dict): raise ValueError("evidence body must be a JSON object")
+                    evidence_id=coordinator.record_evidence(args.item_id,kind=args.kind,issuer=args.issuer,exact_sha=args.exact_sha,policy_version=args.policy_version,body=body,intent_id=args.intent_id,owner=args.owner,generation=args.generation,token=token)
+                    out={"evidence_id":evidence_id}
+                else:
+                    coordinator.resolve(args.item_id,args.owner,args.generation,args.state,evidence_id=args.evidence_id,token=token); out={"resolved":args.item_id,"state":args.state}
+            elif args.release_cmd=="recover": out={"recovered":coordinator.recover(args.item_id,actor=args.actor,reason=args.reason,quiescent=args.quiescent,outcome=args.outcome,evidence_id=args.evidence_id)}
+            elif args.release_cmd=="hold": coordinator.set_hold(args.item_id,actor=args.actor,reason=args.reason); out={"item_id":args.item_id,"held":bool(args.reason)}
+            elif args.release_cmd=="policy":
+                checks=args.required_check if args.required_check is not None else ["ci"]
+                acceptance=args.required_acceptance if args.required_acceptance is not None else ["healthy"]
+                coordinator.set_project_policy(args.project_id,version=args.version,domains=args.domain,actor=args.actor,required_checks=checks,required_approvals=args.required_approvals,required_acceptance=acceptance)
+                out={"project_id":args.project_id,"policy_version":args.version,"required_checks":checks,"required_approvals":args.required_approvals,"required_acceptance":acceptance}
+            elif args.release_cmd=="inspect":
+                row=next((entry for entry in coordinator.list() if entry["id"]==args.item_id),None)
+                if row is None: raise ValueError("unknown release item")
+                out={"item":row,"history":coordinator.history(args.item_id)}
+            elif args.release_cmd=="history": out={"item_id":args.item_id,"history":coordinator.history(args.item_id)}
+            elif args.release_cmd=="prioritize": coordinator.prioritize(args.item_id,args.priority,actor=args.actor); out={"item_id":args.item_id,"priority":args.priority}
+            elif args.release_cmd=="suspend": coordinator.set_hold(args.item_id,actor=args.actor,reason=args.reason); out={"item_id":args.item_id,"state":"held"}
+            elif args.release_cmd=="resume": coordinator.set_hold(args.item_id,actor=args.actor); out={"item_id":args.item_id,"state":"queued"}
+            elif args.release_cmd=="cancel": coordinator.cancel(args.item_id,actor=args.actor,reason=args.reason); out={"item_id":args.item_id,"state":"cancelled"}
+            elif args.release_cmd=="retry": coordinator.retry(args.item_id,actor=args.actor,reason=args.reason); out={"item_id":args.item_id,"state":"queued","attempt":0}
+            elif args.release_cmd=="event-source":
+                if not args.enable_shadow: raise ValueError("fixture event source enrollment requires --enable-shadow")
+                secret=sys.stdin.readline(1026).strip()
+                if not secret or len(secret)>=1025: raise ValueError("fixture event source secret is required on stdin")
+                coordinator.register_event_source(args.source_id,args.project_id,secret,actor=args.actor)
+                out={"source_id":args.source_id,"project_id":args.project_id,"fixture_only":True}
+            elif args.release_cmd=="poll":
+                if not args.enable_shadow: raise ValueError("fixture poll requires --enable-shadow")
+                token=sys.stdin.readline(1026).strip()
+                if not token or len(token)>=1025: raise ValueError("current supervisor token is required on stdin")
+                if len(args.fixtures.encode())>65536: raise ValueError("fixture JSON exceeds 64 KiB")
+                fixtures=json.loads(args.fixtures)
+                out=coordinator.run_fixture_poll_batch(args.source,args.owner,args.generation,token=token,observations=fixtures,limit=args.limit)
+            elif args.release_cmd=="metrics": out=coordinator.metrics()
+            elif args.release_cmd=="tick": out=coordinator.reconciliation_tick()
+            elif args.release_cmd=="drive": out=coordinator.run_dry_run_driver(passes=args.passes,limit=args.limit)
+            elif args.release_cmd=="schedule":
+                coordinator.fallback_seconds=args.fallback_seconds
+                out=coordinator.run_scheduled_dry_run(trigger_type=args.trigger_type,trigger_id=args.trigger_id,ticks=args.ticks,limit=args.limit)
+            elif args.release_cmd == "live-observe":
+                if not args.enable_read_only_provider: raise ValueError("live observation requires --enable-read-only-provider")
+                if args.capture and not args.enable_shadow: raise ValueError("sanitized capture requires --enable-shadow")
+                token=sys.stdin.readline(1026).strip()
+                if not token or len(token)>=1025: raise ValueError("operator-supplied read-only GitHub token is required on stdin")
+                expected=json.loads(_json_input(args.expected,limit=8192,label="expected identity"))
+                transport=GitHubReadOnlyTransport(token)
+                out=GitHubReadOnlyObservationAdapter(transport,timeout_seconds=args.timeout_seconds,max_pages=args.max_pages,max_items=args.max_items).observe(expected)
+                if args.capture:
+                    now=__import__('datetime').datetime.now(__import__('datetime').timezone.utc).isoformat()
+                    out=coordinator.record_observation_capture(out,source=args.source,observer=args.observer,captured_at=now,
+                        authentication="operator_asserted_read_only",input_sha256=out["snapshot_sha256"])
+            elif args.release_cmd == "observe-schedule":
+                if not args.enable_read_only_provider: raise ValueError("recurring live observation requires --enable-read-only-provider")
+                if not args.enable_shadow: raise ValueError("recurring live observation requires --enable-shadow for durable advisory captures")
+                if any(type(value) is not str or not value.strip() or len(value)>128 for value in (args.source,args.observer)):
+                    raise ValueError("observation source and observer labels must be non-empty and at most 128 characters")
+                token=sys.stdin.readline(1026).strip()
+                if not token or len(token)>=1025: raise ValueError("operator-supplied read-only GitHub token is required on stdin")
+                expected=json.loads(_json_input(args.expected,limit=8192,label="expected identity"))
+                canonical_expected=json.dumps(expected,sort_keys=True,separators=(",",":"),allow_nan=False)
+                expected_sha256=hashlib.sha256(canonical_expected.encode()).hexdigest()
+                transport=GitHubReadOnlyTransport(token)
+                adapter=GitHubReadOnlyObservationAdapter(transport,timeout_seconds=args.timeout_seconds,max_pages=args.max_pages,max_items=args.max_items)
+                coordinator.fallback_seconds=args.fallback_seconds
+                def _observe():
+                    return adapter.observe(expected)
+                def _capture(result,index):
+                    stamp=__import__('datetime').datetime.now(__import__('datetime').timezone.utc).isoformat()
+                    return coordinator.record_observation_capture(result,source=args.source,observer=args.observer,
+                        captured_at=stamp,authentication="operator_asserted_read_only",input_sha256=result["snapshot_sha256"])
+                out=coordinator.run_scheduled_live_observations(schedule_id=args.schedule_id,expected_sha256=expected_sha256,
+                    observe=_observe,capture=_capture,ticks=args.ticks,limit=args.limit)
+            elif args.release_cmd in {"observe","capture"}:
+                if args.release_cmd=="capture" and not args.enable_shadow: raise ValueError("capture ingestion requires --enable-shadow")
+                expected=json.loads(_json_input(args.expected,limit=8192,label="expected identity")); fixtures=json.loads(_json_input(args.fixtures,limit=65536,label="observation fixture"))
+                if type(fixtures) is not dict or type(fixtures.get("responses")) is not dict: raise ValueError("fixture input requires a responses object")
+                class _FixtureResponse:
+                    def __init__(self, item): self.status_code=item.get("status",200); self.headers=item.get("headers",{}); self.body=item.get("body")
+                    def json(self): return self.body
+                def _get(path, *, timeout_seconds):
+                    item=fixtures["responses"].get(path)
+                    return _FixtureResponse(item) if type(item) is dict else _FixtureResponse({"status":404,"body":{}})
+                out=GitHubReadOnlyObservationAdapter(_get).observe(expected)
+                out["provenance"]["transport"]="fixture_mocked_get"
+                out["provenance"]["authenticated"]=False
+                if args.release_cmd=="capture":
+                    canonical=json.dumps(fixtures,sort_keys=True,separators=(",",":"))
+                    out=coordinator.record_observation_capture(out,source=args.source,observer=args.observer,
+                        captured_at=args.captured_at,authentication=args.authentication,
+                        input_sha256=hashlib.sha256(canonical.encode()).hexdigest())
+            else: out={"items":coordinator.list()}
         elif args.cmd=="supervisor":
             if args.supervisor_cmd=="register":
                 token=secrets.token_urlsafe(32)
