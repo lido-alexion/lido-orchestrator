@@ -2,13 +2,13 @@
 
 ## Candidate scope
 
-This generic candidate contains the orchestrator package, public user and supervisor documentation, synthetic tests, and conservative process-free cleanup. It is allowlisted and contains no runtime database, credentials, private adapters, operational records, or historical snapshots. The public guide is byte-for-byte preserved from the prior public candidate. The public supervisor protocol is preserved verbatim as the prefix of this candidate protocol, followed by the current cleanup boundary.
+This generic candidate contains the orchestrator package, public user and supervisor documentation, synthetic tests, conservative process-free cleanup, practical launch notes, and a synthetic launch fixture. It is allowlisted and contains no runtime database, credentials, private adapters, operational records, or historical snapshots. The prompt guide `QUICK_GUIDE.md` is byte-for-byte preserved from the prior public candidate. The public supervisor protocol is preserved verbatim as the prefix of this candidate protocol, followed by the current cleanup boundary.
 
 ## Cleanup capability
 
 Cleanup preview is read-only. Deletion still requires explicit execution, a terminal task, exact attempt and generation ownership, durable `process_free` classification, separate inactivity evidence, and distinct preservation authorization. Any tree containing Git metadata or uncertain Git state within its dedicated managed root is retained, including invalid Git directory markers in ancestors, bare, nested, linked, and parent repositories. Only an explicit ordinary outside-repository probe result means Git metadata is absent. Git, identity, and mount checks repeat at the final deletion fence; empty managed-root removal repeats mount and identity checks. Process-backed cleanup is unsupported and remains fail-closed.
 
-The byte cap is an eligibility limit, not a runtime quota. The package does not provide OS process containment, descendant-quiescence proof, write confinement, or hard resource quotas. See `CLEANUP_LIFECYCLE.md` for separate isolated-host acceptance requirements.
+The byte cap is an eligibility limit, not a runtime quota. The package does not provide OS process containment, descendant-quiescence proof, write confinement, or hard resource quotas; those capabilities and their runtime acceptance are outside this practical launch milestone.
 
 ## CI and verification
 
@@ -30,10 +30,14 @@ Each CLI reconciliation cycle emits a fixed-schema JSON record to stderr. Record
 
 The README documents revision-pinned isolated installation with explicit preflight guards, a reviewed offline build wheelhouse, and operator-assisted SQLite backup and recovery. It does not automate restore or service replacement. The example user unit remains dry-run; its revision placeholder must be resolved by the operator. Synthetic tests exercise an actual periodic CLI loop on disposable state and document guard behavior. Package installation, deployment and persistent-service behavior still require their own acceptance evidence.
 
+## Noninteractive Codex launch
+
+The Codex adapter explicitly connects child stdin to `DEVNULL`, preventing inherited supervisor pipes or sockets from waiting for interactive input. A synthetic socket-backed stdin regression verifies this without launching Codex; it does not change the opt-in gates, sandbox arguments, task fencing, or dispatch budgets.
+
 ## Remaining acceptance
 
 - Independent review of source, adversarial tests, generic documentation, and frozen inventory.
 - Successful normal package CI, including disposable package installation.
-- Separate authorized isolated-host acceptance before any process-backed cleanup is considered.
+- Independent supervisor review and explicit approval before any real non-production Codex pilot.
 
 This handoff does not authorize commit, tag, publication, push, install outside CI, deployment, host policy changes, real workers, external provider actions, or production cleanup.

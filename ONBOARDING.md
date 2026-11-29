@@ -1,6 +1,6 @@
 # Operator onboarding
 
-Mandatory operating guidance: [SUPERVISOR_PROTOCOL.md](SUPERVISOR_PROTOCOL.md). Prompt examples: [QUICK_GUIDE.md](QUICK_GUIDE.md). Prompt wording does not imply a supported CLI feature; inspect installed `lido supervisor --help` and run `lido --db PATH_TO_DISPOSABLE_FIXTURE info` before relying on an operation.
+For launch preparation, manual/hourly fallback, and the bounded synthetic fixture, see [PRACTICAL_LAUNCH.md](PRACTICAL_LAUNCH.md). Mandatory operating guidance: [SUPERVISOR_PROTOCOL.md](SUPERVISOR_PROTOCOL.md). Prompt examples: [QUICK_GUIDE.md](QUICK_GUIDE.md). Prompt wording does not imply a supported CLI feature; inspect installed `lido supervisor --help` and run `lido --db PATH_TO_DISPOSABLE_FIXTURE info` before relying on an operation.
 
 Install the reviewed source snapshot into a dedicated Python 3.12 virtual environment using that environment’s Python with `python -m pip install .`; this installs the `lido` CLI at the version in `pyproject.toml`. Record the source revision and package version for upgrades and rollback. See [README.md](README.md#versioned-install-preflight-backup-and-rollback) for the install, SQLite online-backup, preflight, and rollback procedure. Keep `--db` pointed at one trusted local SQLite database for manual and scheduled commands.
 
