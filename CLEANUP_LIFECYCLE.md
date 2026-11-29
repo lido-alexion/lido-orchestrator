@@ -1,4 +1,4 @@
-# Cleanup lifecycle and Codex containment acceptance plan
+# Cleanup lifecycle and deferred Codex containment design
 
 ## Supported cleanup boundary
 
@@ -14,9 +14,9 @@ Only registered, exact-attempt, explicitly process-free resources with no detect
 
 Process-backed Codex resources are not eligible for automatic or explicit cleanup. `assess_cgroup_containment()` is diagnostic only and always reports `authorized=false`. A transient cgroup permission observation, process-group membership, leader exit, timeout, or absent PID cannot prove non-migration, descendant quiescence, write confinement, or quota enforcement.
 
-## Separate conservative OS containment path
+## Deferred conservative OS containment design
 
-This plan is a design and acceptance gate, not implemented functionality. It requires an isolated target host and explicit host authorization before any configuration or service change.
+This optional design is outside the practical launch milestone and is not a launch prerequisite. Do not provision infrastructure or implement it for the current release. Retain launched or ambiguous resources for review. If ever separately resumed, this plan is a design and acceptance gate, not implemented functionality. It requires an isolated target host and explicit host authorization before any configuration or service change.
 
 1. **Non-migration:** A privileged host administrator provisions one unique transient systemd service and dedicated delegated cgroup for each exact task/attempt/generation. The worker is launched inside the boundary before it can execute task code. Persist and verify the unit identity and canonical ControlGroup before launch is released. The worker UID must have no write access to ancestor or sibling `cgroup.procs` controls and no delegated ability to move itself or descendants elsewhere. Verify effective permissions from the worker identity; fail closed if delegation is broad, missing, or ambiguous.
 2. **Quiescence:** The unit uses control-group shutdown semantics. Before cleanup, the supervisor revalidates the exact unit identity and recursively inspects the cgroup. Require the unit stopped and all descendant process membership empty across repeated checks, with no PID-only fallback. On supervisor restart, recover only by querying that exact unit and generation. Missing, reused, changed, or inaccessible unit/cgroup identity retains all resources.

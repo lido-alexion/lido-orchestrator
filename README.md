@@ -1,6 +1,6 @@
 # Lido Orchestrator
 
-See [ACCEPTANCE.md](ACCEPTANCE.md) for the supported release boundary and separately authorized containment pilot proposal.
+See [PRACTICAL_LAUNCH.md](PRACTICAL_LAUNCH.md) for the bounded launch plan and synthetic validation; [ACCEPTANCE.md](ACCEPTANCE.md) records the supported release boundary.
 
 Before every supervisor execution, follow the mandatory [SUPERVISOR_PROTOCOL.md](SUPERVISOR_PROTOCOL.md). The twelve [QUICK_GUIDE.md](QUICK_GUIDE.md) prompts are examples only; check [ONBOARDING.md](ONBOARDING.md) and installed `lido supervisor --help` for supported operations.
 
@@ -103,40 +103,9 @@ If an operator chooses to verify SMTP connectivity, use a new disposable SQLite 
 
 `project-snapshot PROJECT_ID` returns a bounded read-only inventory of relative path names, entry types, and regular-file sizes. It never opens/copies project file contents, and skips common generated/VCS directories. The Codex planning adapter includes this inventory as context in its isolated scratch task. It is descriptive metadata only: snapshots do not make the project root available to Codex and cannot prove that a root is non-production. Use only a deliberately selected non-production project for this opt-in path.
 
-### Isolated non-production planning and handoff pilot
+### Practical launch and bounded Codex pilot
 
-This opt-in pilot exercises one approved read-only planning task and one immediately handed-off read-only follow-up in a disposable database. Codex runs in its empty per-task scratch directory; it never receives the registered project root. Run only from a normal user shell with the configured Codex CLI available. The pilot explicitly enables the real adapter and preapproved read-only handoff. Never run it under a pinned service or against production systems, credentials, external accounts, or another supervisor. Keep the database until its audit has been inspected:
-
-```sh
-pilot_dir=$(mktemp -d)
-export LIDO_ENABLE_CODEX=1
-mkdir "$pilot_dir/empty-project"
-python3.12 -m lido_orchestrator --db "$pilot_dir/state.sqlite3" register-project pilot "$pilot_dir/empty-project"
-task=$(python3.12 -m lido_orchestrator --db "$pilot_dir/state.sqlite3" submit pilot \
-  'Create a brief two-step read-only plan. Return exactly one follow-up step that only summarizes your plan; mark it approval_required=false and read_only=true. Do not inspect or modify files, execute commands, or access networks.' \
-  --workflow-budget 2 --workflow-max-depth 1 --workflow-timeout 1800 \
-  --no-approval | python3.12 -c 'import json,sys; print(json.load(sys.stdin)["task_id"])')
-python3.12 -m lido_orchestrator --db "$pilot_dir/state.sqlite3" --codex \
-  --allow-preapproved-read-only-steps reconcile --max-tasks 2
-python3.12 -m lido_orchestrator --db "$pilot_dir/state.sqlite3" status
-python3.12 - "$pilot_dir/state.sqlite3" "$task" <<'PYSQL'
-import sqlite3,sys
-db=sqlite3.connect(sys.argv[1]); parent=sys.argv[2]
-print('task lifecycle and audit times (Unix seconds):')
-print(db.execute("""select t.id,t.parent_task_id,t.status,t.attempts,
-  (select min(at) from audit where entity_id=t.id and action='task_submitted') submitted_at,
-  (select min(at) from audit where entity_id=t.id and action='task_decided') decided_at,
-  (select min(at) from audit where entity_id=t.id and action='task_dispatched') dispatched_at
-  from tasks t where t.id=? or t.parent_task_id=? order by t.created""",(parent,parent)).fetchall())
-print('parent decision-to-child-dispatch latency (seconds):')
-print(db.execute("""select round(cast((select min(at) from audit where entity_id=c.id and action='task_dispatched')-
-  (select min(at) from audit where entity_id=p.id and action='task_decided') as real),3)
-  from tasks p join tasks c on c.parent_task_id=p.id where p.id=?""",(parent,)).fetchone())
-PYSQL
-unset LIDO_ENABLE_CODEX
-```
-
-Expected evidence is a succeeded parent and child, the child's `parent_task_id`, one completion event and dispatch audit per task, one attempt each, measured decision-to-handoff latency, and no third task even if the model proposes additional work. Treat `needs_review`, a missing child/event/latency, or extra attempts as pilot failure. The durable workflow budget of two is the safety control; `--max-tasks 2` only limits that particular reconcile call. This is an optional user-controlled read-only pilot procedure, not an instruction to run it while preparing or reviewing a release and not permission or a procedure for writable execution. After review, remove the temporary directory manually. Keep any service configuration unchanged during the pilot.
+Follow [PRACTICAL_LAUNCH.md](PRACTICAL_LAUNCH.md) for manual/hourly fallback, the independently reviewed one-task non-production Codex pilot plan, and executable synthetic validation. No provider-native trigger or external supervisor scheduler is implemented. The actual Codex pilot is not part of candidate verification and requires separate explicit operator/reviewer approval.
 
 ### Synthetic integration contract
 
