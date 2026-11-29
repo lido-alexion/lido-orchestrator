@@ -88,3 +88,50 @@ Verify your Lido Orchestrator registration, event triggers, hourly fallback and 
 - Local trusted-operator identity is audit context, not authenticated chat identity. Verify provider user/chat IDs independently before routing an event.
 - Provider filters select candidate events only. Verify same-chat behavior, filtered and unfiltered events, and pause/delete limits in an isolated account before enabling a native integration.
 - Verify each operation against authoritative state and report any remaining manual steps.
+
+## Verify a deployed service (terminal commands)
+
+Run on the host as the account owning the user service. These commands inspect state only; they do not register a supervisor or dispatch work.
+
+```sh
+systemctl --user status lido-orchestrator --no-pager
+systemctl --user show lido-orchestrator -p ActiveState -p SubState -p MainPID -p NRestarts -p ExecStart
+journalctl --user -u lido-orchestrator -n 20 --no-pager
+```
+
+Use the installed CLI path and database shown by the service's ExecStart. Do not accidentally create or inspect a new default database. Substitute the actual paths in the following examples:
+
+```sh
+LIDO=/path/to/installed/venv/bin/lido
+DB="$HOME/.local/state/lido-orchestrator/state.sqlite3"
+"$LIDO" --db "$DB" info
+"$LIDO" --db "$DB" supervisor list
+"$LIDO" --db "$DB" supervisor status SUPERVISOR_ID
+"$LIDO" --db "$DB" status
+```
+
+Verify active/running service, successful natural reconciliation cycles, and the actual registry entries. A running service with an empty registry is a deployed platform, not an adopted supervisor system. A local five-minute reconciliation loop is not a ChatGPT wake-up.
+
+## Onboard an existing supervisor (registration-only pilot)
+
+Copy into that supervisor's conversation:
+
+```text
+Register yourself with Lido Orchestrator. Read the current AGENTS.md, ONBOARDING.md and SUPERVISOR_PROTOCOL.md in its official repository. Identify the deployed authoritative database and approved project association. Preserve my existing responsibilities, authorization boundaries, active workers and hourly automation. Start with registration, authenticated heartbeat, worker association and read-only reconciliation. Do not enable real dispatch or duplicate existing workers. Verify and report your supervisor ID, generation, heartbeat, owned tasks and integration status. If enrollment authority or project identity is uncertain, stop and report it. Keep route tokens private. Do not claim native wake-up is enabled unless verified.
+```
+
+Use the trusted-local enrollment and heartbeat instructions in [ONBOARDING.md](ONBOARDING.md). Inspect existing registrations before enrolling; do not duplicate identities. Registration does not automatically adopt existing tasks or prove worker or chat identity.
+
+## Verify all registered supervisors
+
+```text
+List all registered Lido Orchestrator supervisors, their responsibilities, health, active workers, heartbeat status and pending tasks. Verify against the authoritative deployed SQLite database. Distinguish registered associations from observed live worker identity, and report unknowns. Do not mutate anything.
+```
+
+## Verify immediate event-driven wake-up
+
+```text
+Verify the end-to-end worker completion/failure to responsible ChatGPT supervisor wake-up. Use an authorized isolated non-production supervisor and a bounded synthetic task. Verify the target conversation, event ownership and authenticated receipt, replay rejection, concurrent hourly/event deduplication and next safe task assignment without waiting for the hourly trigger. Report actual latency, delivery evidence and remaining platform restrictions. Do not enable production dispatch or change existing supervisors.
+```
+
+A successful local worker completion, an SMTP email, or a generic event-triggered test is not proof that the correct supervisor has resumed. The event-driven objective remains incomplete until the full loop is independently demonstrated. See [PRACTICAL_LAUNCH.md](PRACTICAL_LAUNCH.md) for the current fallback and limitations.
