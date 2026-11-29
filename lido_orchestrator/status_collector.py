@@ -155,14 +155,14 @@ def collect_status(database, service_observation=None, *, reconciliation_observa
                 # Engine issue claims have a distinct canonical form. Expose only
                 # validated host/path/number, never the description or raw key.
                 issue = re.fullmatch(r"repo:([a-z0-9.-]+(?::[0-9]{1,5})?)/([a-z0-9._/-]+)#issue:([1-9][0-9]{0,17})", key) if isinstance(key,str) else None
-                if issue and item["generation"] == generation and not any(part in (".", "..") for part in issue.group(2).split("/")):
+                if issue and generation is not None and item["generation"] == generation and not any(part in (".", "..") for part in issue.group(2).split("/")):
                     works.append({"kind":"issue","repository":issue.group(1)+"/"+issue.group(2),"issue":int(issue.group(3)),"generation":item["generation"],"conflict":conflict})
                     continue
                 # Project is part of the explicit normalized declaration, not
                 # necessarily the supervisor's home project. Resolve against
                 # registered project IDs and withhold ambiguous colon prefixes.
                 matches = []
-                if isinstance(key, str) and key.startswith("work:") and item["generation"] == generation:
+                if isinstance(key, str) and key.startswith("work:") and generation is not None and item["generation"] == generation:
                     for project_id in registered_projects:
                         prefix = "work:" + project_id.casefold() + ":"
                         work_id = key[len(prefix):] if key.startswith(prefix) else None
@@ -208,6 +208,7 @@ def main():
     parser.add_argument("--db",required=True)
     parser.add_argument("--observation-stdin", "--service-observation-stdin", dest="observation_stdin", action="store_true", required=True,
                         help="read JSON {service,reconciliation,boot} observations from stdin (legacy service-only object also accepted)")
+    parser.add_argument("--publish-directory", help="opt in to atomic schema-v3 publication in this fixed, owned directory")
     args=parser.parse_args()
     try: observation=json.load(sys.stdin)
     except Exception: observation=None
@@ -215,8 +216,18 @@ def main():
         service, reconciliation, boot = observation.get("service"), observation.get("reconciliation"), observation.get("boot")
     else:
         service, reconciliation, boot = observation, None, None
-    print(json.dumps(collect_status(args.db, service, reconciliation_observation=reconciliation,
-                                    boot_observation=boot), sort_keys=True))
+    snapshot = collect_status(args.db, service, reconciliation_observation=reconciliation,
+                              boot_observation=boot)
+    if args.publish_directory is not None:
+        from .status_publisher import SnapshotDurabilityUncertain, SnapshotPublicationError, publish_snapshot
+        try:
+            publish_snapshot(snapshot, args.publish_directory)
+        except SnapshotDurabilityUncertain:
+            print("status snapshot commit or durability is uncertain; inspect it before retrying", file=sys.stderr)
+            raise SystemExit(3)
+        except (SnapshotPublicationError, OSError):
+            parser.error("status snapshot was not replaced; publication refused")
+    print(json.dumps(snapshot, sort_keys=True))
 
 
 if __name__ == "__main__": main()
