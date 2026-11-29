@@ -116,3 +116,11 @@ python3.12 tools/supervisor-operator.py --db ./state.sqlite3 --state-dir ./priva
 ```
 
 The helper stores the one-time route token in a mode-0600 file below a mode-0700 current-user-owned state directory. Protect and back up the SQLite database separately; the helper does not authenticate the local operator or alter the trusted-local security model.
+
+## Deployed-service inspection and existing-supervisor adoption
+
+The reusable copyable prompts and read-only service/registry commands are in [QUICK_GUIDE.md](QUICK_GUIDE.md#verify-a-deployed-service-terminal-commands). Identify the exact installed executable and authoritative database from the service configuration. Never use the disposable onboarding example against production by simply changing the database path. Existing-supervisor registration requires an approved project mapping and trusted-local enrollment; preserve existing worker execution, approvals and hourly schedules. Verify the exact registration and generation, explicitly heartbeat using a private token, and reconcile without enabling real dispatch. Existing work is not automatically adopted.
+
+## Event-driven objective acceptance
+
+An immediate worker-to-supervisor wake is distinct from local reconciliation, SMTP delivery and supervisor registration. Use an isolated supervisor to prove authenticated completion/failure/escalation routing, correct target conversation, event replay and hourly/event concurrency safety, then the next authorized task assignment before the hourly fallback. Record actual latency. Supported provider triggers may be configured via ChatGPT Work where available; see [OpenAI scheduled tasks](https://help.openai.com/en/articles/10291617-scheduled-tasks-in-chatgpt). Account eligibility and same-conversation targeting require actual verification. Do not infer integration support from a generic Gmail test. Keep the hourly fallback and fail closed until this end-to-end gate passes.
