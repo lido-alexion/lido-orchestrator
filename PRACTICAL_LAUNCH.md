@@ -86,6 +86,21 @@ git diff --check
 
 Passing synthetic checks establish orchestration and documentation behavior only. They do not validate a provider integration, host isolation, runtime containment, production operation, or live Codex execution.
 
+## Read-only release observer pilot checklist
+
+The generic merge queue assessment is advisory and fail-closed: a public organization-owned repository qualifies; a private organization-owned repository requires GitHub Enterprise Cloud; a personal-owned repository is ineligible. Unknown repository ownership or private organization plan remains unknown. The approved expected policy must map each GitHub Actions required check to its workflow file, and each observed workflow definition must include the `merge_group` trigger. Missing or inaccessible evidence stays unknown and never relaxes strict head/base/policy/run freshness. See GitHub's [merge queue eligibility](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue) and [`merge_group` event](https://docs.github.com/en/actions/using-workflows/events-that-trigger-workflows#merge_group) documentation.
+
+Candidate verification uses mocked provider responses only. A real read-only shadow pilot has not run: it requires separate explicit operator approval for one repository/account and an operator-supplied scoped read-only GitHub App user/installation credential on stdin. Keep account approval, scoped credential, and repository-specific review distinct from local candidate readiness.
+
+1. An independent operator authorizes one repository and writes its exact immutable PR, ref/SHA, run, project, attempt/generation, and approved policy identity to a private expected file.
+2. Rehearse the same identity shape with mocked responses and a disposable SQLite database. Confirm advisory-only output and unknown handling for inaccessible or incomplete evidence.
+3. If separately authorized, use an operator-supplied read-only GitHub App user/installation token on stdin with only required read grants. Confirm exact endpoint access and pagination; do not rerun workflows or alter repository settings.
+4. Choose one stable schedule ID and fixed tick/scan bounds. Use the 300-second cadence and preserve the same expected identity and bounds when resuming. Inspect local receipts/captures offline after each run.
+5. If a tick is reported ambiguous, do not reuse it or infer whether the provider completed the GET. Review local receipts and start a new schedule ID only for a separately approved observation.
+6. Have a human compare the inventory with existing approved repository policy, record unavailable bypass identities and unknown ruleset applicability, and keep merge/deploy decisions independent of this advisory result.
+
+The observer creates no service and has no authority to approve, claim, merge, deploy, release locks, or change project permissions. The human gate is explicit authorization of the selected repository and account, followed by independent review of repository-specific evidence and the candidate delta.
+
 ## Current limits and next steps
 
 - Native event integration and external supervisor scheduling are unavailable. The provider event-source discovery attempt returned 404; do not guess endpoints. Continue manual/hourly triggers until documentation/account UI and an independently approved same-chat/wrong-chat pilot verify a supported provider trigger.
