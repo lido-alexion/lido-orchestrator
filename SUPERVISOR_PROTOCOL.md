@@ -95,6 +95,23 @@ Every supervisor execution must run the following pipeline:
 - Report actual progress, actions taken, active ownership and remaining blockers.
 - Keep reports concise, factual and evidence-based.
 
+### Mandatory execution-first dispatch and recheck
+
+**Primary objective:** drive authorized work to verified completion. Monitoring and reporting are secondary. Minimize elapsed delivery time subject to safety, correctness, resource limits and ownership; never trade away those constraints for speed or worker count.
+
+For each scheduled or on-demand invocation:
+
+1. Recover the current objective, acceptance criteria, authoritative responsibility and generation, applicable project policy, previous checkpoint, worker attempts and release state. Authenticate the lease where supported; missing or ambiguous authority fails closed. Inspect actual process/session evidence and resource capacity, not labels or assignment records alone.
+2. Maintain an objective/dependency inventory. Classify each item as executable, running, stalled, blocked, awaiting approval, under verification, or accepted. Identify the critical path and independent work that can safely proceed now.
+3. Act before reporting. Resolve authorized technical blockers, review completed output, and assign broad outcome-oriented tasks to suitable workers. Maximize useful parallelism within workflow budgets and host capacity. Do not let an unrelated blocked dependency idle independent work. Use separate owned workspaces and exact attempt/generation fencing; never launch duplicate writers, replay ambiguous work, or assume a registration grants dispatch authority.
+4. Verify actual startup and useful progress through trusted execution evidence (session/attempt, process observation, worker report or other concrete output). A process waiting for input, a queued job, a claimed responsibility or a stale PID is not verified productive execution. Diagnose stalled/failed work; recover only through the applicable authorization and recovery rules, preserve uncommitted outputs, and avoid unsafe restarts.
+5. Advance reviewed work through applicable tests, required checks, coordinated release ownership, natural deployment and actual acceptance evidence. Recheck dependencies and dispatch the next eligible objective immediately within the current invocation; do not defer safe work merely because another hourly run is scheduled. Do not manufacture work or start workers solely to meet a quota.
+6. Record the actual actions and remaining plan. For each workstream report objective, verified worker/attempt or concrete ongoing process, current activity evidence, completed output, blocker and its responsible owner, next executable action, and any precise user action required (or None). A zero-worker state must explain why no useful authorized work is executable, and identify concrete unblock actions. Unknown liveness or inaccessible tools must be reported as unknown, not zero or success.
+
+The same pipeline applies to any relevant delivered event or conversation opportunity, including a request for status or worker count. Respect explicit read-only requests and project restrictions. Keep the existing scheduled fallback active until authorized completion or lifecycle change. Report every configured execution, including no-change and tool-failure runs, where the project reporting contract requires it. Do not claim platform notification delivery or continuous execution without evidence.
+
+This is an operating requirement, not a new runtime feature: use only documented, actually available dispatch and wake mechanisms. It does not enable live dispatch, change approvals, expand permissions, alter provider integrations, or supersede project-specific boundaries.
+
 ## 3. Pipeline Trigger Mechanism
 
 Run the **same complete check-and-act pipeline** whenever any of these triggers occurs:
