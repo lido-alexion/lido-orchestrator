@@ -14,6 +14,7 @@ from lido_orchestrator.status_publisher import (
     LOCK_NAME, MAX_SNAPSHOT_BYTES, SNAPSHOT_NAME, SnapshotDurabilityUncertain,
     SnapshotPublicationError, SnapshotReadError, publish_snapshot, read_snapshot,
 )
+from lido_orchestrator import status_publisher
 from lido_orchestrator.status_collector import main as collector_main
 
 
@@ -169,6 +170,53 @@ class StatusPublisherTests(unittest.TestCase):
             directory.chmod(0o770)
             with self.assertRaises(SnapshotPublicationError):
                 publish_snapshot(snapshot, directory)
+
+    def test_pins_ancestors_with_opath_but_keeps_leaf_readable_for_fsync(self):
+        self.assertTrue(hasattr(os, "O_PATH"), "O_PATH traversal is Linux-specific")
+        with tempfile.TemporaryDirectory() as td:
+            parent = Path(td) / "search-only"
+            leaf = parent / "exchange"
+            parent.mkdir(mode=0o700)
+            leaf.mkdir(mode=0o700)
+            parent.chmod(0o300)
+            try:
+                opened = []
+                real_open = os.open
+
+                def track(path, flags, mode=0o777, *, dir_fd=None):
+                    opened.append((path, flags, dir_fd is not None))
+                    return real_open(path, flags, mode, dir_fd=dir_fd) if dir_fd is not None else real_open(path, flags, mode)
+
+                with mock.patch.object(status_publisher.os, "open", side_effect=track):
+                    dfd = status_publisher._open_directory(leaf)
+                    os.close(dfd)
+                self.assertEqual(os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, opened[0][1])
+                self.assertTrue(all(flags & os.O_PATH for _, flags, relative in opened[1:-1] if relative))
+                self.assertEqual(os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, opened[-1][1])
+                self.assertTrue(opened[-1][2])
+                dfd = status_publisher._open_directory(leaf)
+                try:
+                    os.fsync(dfd)
+                finally:
+                    os.close(dfd)
+            finally:
+                parent.chmod(0o700)
+
+    def test_opath_traversal_still_requires_readable_exact_leaf(self):
+        with tempfile.TemporaryDirectory() as td:
+            parent = Path(td) / "search-only"
+            leaf = parent / "exchange"
+            parent.mkdir(mode=0o700)
+            leaf.mkdir(mode=0o700)
+            parent.chmod(0o300)
+            leaf.chmod(0o300)
+            try:
+                with self.assertRaises(SnapshotPublicationError):
+                    publish_snapshot(self.snapshot(), leaf)
+                leaf.chmod(0o700)
+                self.assertEqual([], list(leaf.iterdir()))
+            finally:
+                parent.chmod(0o700)
 
     def test_post_replace_directory_fsync_failure_is_durability_uncertain(self):
         old = self.snapshot()
