@@ -12,6 +12,7 @@ import sqlite3
 import time
 import uuid
 import hmac
+import threading
 from datetime import datetime, timezone
 
 
@@ -52,6 +53,10 @@ class ReleaseCoordinator:
         if db.in_transaction:
             raise ValueError("ReleaseCoordinator requires a SQLite connection with no open transaction")
         self.db, self.clock, self.enabled, self.aging_seconds = db, clock, bool(enabled), aging_seconds
+        # SQLite serializes independent connections, but a single connection
+        # cannot host overlapping transactions. Merge observations are the one
+        # public operation that supports concurrent callers on one coordinator.
+        self._fixture_merge_observation_lock = threading.RLock()
         self.poll_interval_seconds, self.stale_seconds, self.timeout_seconds = poll_interval_seconds, stale_seconds, timeout_seconds
         self.fallback_seconds = fallback_seconds
         self.sleep = sleep
@@ -299,8 +304,8 @@ class ReleaseCoordinator:
         if type(project_id) is not str or type(version) is not str or type(actor) is not str or not project_id.strip() or not version.strip() or not actor.strip():
             raise ValueError("project ID, policy version, and actor are required")
         normalized = self._domains(domains)
-        if isinstance(required_checks, (str, bytes)) or isinstance(required_acceptance, (str, bytes)) or type(required_approvals) is not int or required_approvals < 1:
-            raise ValueError("policy requires non-empty checks and acceptance criteria and at least one approval")
+        if isinstance(required_checks, (str, bytes)) or isinstance(required_acceptance, (str, bytes)) or type(required_approvals) is not int or required_approvals < 0:
+            raise ValueError("policy requires non-empty checks and acceptance criteria and a non-negative approval count")
         checks = sorted(set(required_checks)); acceptance = sorted(set(required_acceptance))
         if not checks or not acceptance or any(type(x) is not str or not x.strip() for x in (*checks, *acceptance)):
             raise ValueError("policy requirements cannot be empty")
@@ -1322,13 +1327,113 @@ class ReleaseCoordinator:
         classification=result.get("classification")
         if type(classification) is not str or classification not in self.CAPTURE_CLASSIFICATIONS:
             classification="malformed_data"
+        attribution=result.get("check_attempt_attribution")
+        post_attribution=result.get("post_merge_attempt_attribution")
+        def proven_attempt(value):
+            links=value.get("checks") if type(value) is dict else None
+            return (type(value) is dict and value.get("state")=="proven"
+                    and value.get("reason")=="exact_attempt_jobs_linked_to_required_check_runs"
+                    and type(links) is list and bool(links)
+                    and all(type(link) is dict and type(link.get("check_run_id")) is int and link["check_run_id"]>0
+                            and type(link.get("job_id")) is int and link["job_id"]>0
+                            and type(link.get("name")) is str and bool(link["name"]) for link in links))
+        # A caller-supplied summary cannot turn unknown attempt linkage into a
+        # positive persisted readiness label. Preserve the observation, but
+        # normalize its label to the corresponding unknown-gates state.
+        if classification == "candidate_checks_and_reviews_ready_merge_not_observed" and not proven_attempt(attribution):
+            classification="required_gate_unknown"
+        elif classification == "candidate_merge_observed":
+            selected=post_attribution if type(post_attribution) is dict and post_attribution.get("state") != "not_applicable" else attribution
+            if not proven_attempt(selected):
+                classification="candidate_merge_observed_with_unknown_gates"
+        elif classification == "natural_post_merge_push_run_observed" and not proven_attempt(post_attribution):
+            classification="natural_post_merge_push_run_with_unknown_gates"
+        elif classification == "checks_reviews_and_run_final" and not proven_attempt(attribution):
+            classification="required_gate_unknown"
         pagination=result.get("pagination_complete")
         if type(pagination) is not bool:
             pagination=None
-        sanitized={"schema_version":1,"classification":classification,
+        identity_problem = bool(result.get("mismatches") or result.get("identity_unknowns"))
+        if identity_problem and classification in {
+                "candidate_checks_and_reviews_ready_merge_not_observed", "checks_reviews_and_run_final",
+                "candidate_merge_observed", "natural_post_merge_push_run_observed"}:
+            classification = {
+                "candidate_checks_and_reviews_ready_merge_not_observed":"required_gate_unknown",
+                "checks_reviews_and_run_final":"required_gate_unknown",
+                "candidate_merge_observed":"candidate_merge_observed_with_unknown_gates",
+                "natural_post_merge_push_run_observed":"natural_post_merge_push_run_with_unknown_gates",
+            }[classification]
+        sanitized={"schema_version":2,"classification":classification,
                    "authority":"advisory_shadow_only","advisory_only":True,
                    "authoritative_acceptance":False,"provider_write_authorized":False,
                    "locks_may_be_released":False,"pagination_complete":pagination}
+        attribution_reasons={"attempt_jobs_unavailable","malformed_or_mismatched_attempt_job_identity",
+            "attempt_job_attempt_mismatch","attempt_job_check_run_link_missing","attempt_job_check_run_link_malformed",
+            "check_run_identity_missing_or_duplicate","required_check_run_missing",
+            "required_check_run_skipped","required_check_run_not_successful","required_check_run_missing_or_ambiguous",
+            "required_check_job_link_missing_or_ambiguous","required_check_job_name_mismatch",
+            "required_check_job_not_successful","exact_attempt_jobs_linked_to_required_check_runs",
+            "deadline_exceeded","transport_failure","rate_limited","authentication_failure","access_denied",
+            "missing_data","provider_failure","malformed_data","malformed_pagination","limit_exceeded"}
+        def clean_attribution(value):
+            value=value if type(value) is dict else {}
+            state=value.get("state")
+            clean={"state":state if type(state) is str and state in {"proven","unknown","not_applicable"} else "unknown"}
+            reason=value.get("reason")
+            if type(reason) is str and reason in attribution_reasons:
+                clean["reason"]=reason
+            for key in ("required_check_count","linked_check_count","skipped_check_run_count",
+                        "duplicate_check_run_count","attempt_linked_check_run_count"):
+                count=value.get(key)
+                if type(count) is int and 0 <= count <= 100:
+                    clean[key]=count
+            return clean
+        sanitized["check_attempt_attribution"]=clean_attribution(attribution)
+        sanitized["post_merge_attempt_attribution"]=clean_attribution(post_attribution)
+        # Identity mismatch labels are fixed field names from the adapter, not
+        # provider values. Retaining this allowlist makes drift diagnosable
+        # without persisting repository refs, SHAs, check names, or response bodies.
+        identity_fields={"pr_number","head_sha","base_sha","head_ref","base_ref","base_repository",
+            "run_id","run_head_sha","run_repository","run_head_ref","run_attempt","run_pull_request",
+            "deployment_id","deployment_sha","repository_full_name","repository_owner","check_run_head_sha",
+            "commit_status_sha","check_run_source","post_merge_check_run_head_sha","post_merge_commit_status_sha",
+            "run_event","run_target_sha","malformed_pr_or_run_identity"}
+        mismatches=result.get("mismatches")
+        if type(mismatches) is list:
+            sanitized["identity_mismatches"]=sorted({item for item in mismatches if type(item) is str and item in identity_fields})[:32]
+        unknowns=result.get("identity_unknowns")
+        if type(unknowns) is list:
+            sanitized["identity_unknowns"]=sorted({item for item in unknowns if type(item) is str and item in identity_fields})[:32]
+        for key in ("checks", "post_merge_checks", "reviews", "workflow_attempt_jobs"):
+            value=result.get(key)
+            state=value.get("state") if type(value) is dict else None
+            if type(state) is str and state in {"success","failure","pending","unknown","satisfied","not_satisfied","not_applicable","observed"}:
+                summary={"state":state}
+                if key == "reviews":
+                    for count_key in ("approvals", "reviewers", "conflicts", "malformed", "required"):
+                        count=value.get(count_key)
+                        if type(count) is int and 0 <= count <= 100:
+                            summary[count_key]=count
+                    if type(value.get("complete")) is bool:
+                        summary["complete"]=value["complete"]
+                    if type(value.get("conflicts")) is int and value["conflicts"] > 0:
+                        summary["reason"]="conflicting_review_records"
+                    elif type(value.get("malformed")) is int and value["malformed"] > 0:
+                        summary["reason"]="malformed_review_records"
+                    elif value.get("complete") is not True:
+                        summary["reason"]="review_records_incomplete"
+                    elif (type(value.get("approvals")) is int and type(value.get("required")) is int
+                          and value["approvals"] < value["required"]):
+                        summary["reason"]="insufficient_review_approvals"
+                sanitized[key]=summary
+        if "reviews" not in sanitized:
+            sanitized["reviews"]={"state":"unknown","reason":"review_records_unavailable"}
+        for key in ("merge_observed","candidate_merge_observed","external_merge_observed","gate_failure_observed"):
+            if type(result.get(key)) is bool:
+                sanitized[key]=result[key]
+        workflow=result.get("workflow_run")
+        if type(workflow) is dict:
+            sanitized["workflow_run"]={key:workflow[key] for key in ("status","conclusion") if type(workflow.get(key)) is str and len(workflow[key]) <= 64}
         provenance=result.get("provenance") if type(result.get("provenance")) is dict else {}
         for key in ("transport", "source"):
             value=provenance.get(key)
@@ -1659,29 +1764,83 @@ class ReleaseCoordinator:
         return self._create_external_intent(item_id,owner,generation,"fixture_github_merge",merge_request,token=token,fixture_stage=True)
 
     def observe_fixture_merge(self, item_id, owner, generation, *, token, intent_id, observation):
+        """Serialize concurrent merge observations sharing this coordinator/connection."""
+        with self._fixture_merge_observation_lock:
+            return self._observe_fixture_merge_transaction(item_id, owner, generation, token=token,
+                                                           intent_id=intent_id, observation=observation)
+
+    def _observe_fixture_merge_transaction(self, item_id, owner, generation, *, token, intent_id, observation):
         """Record an observation against its exact merge intent without retrying it."""
         from .provider_contract import ReleaseExpectation, FixtureGitHubAdapter
-        item = self.db.execute("SELECT * FROM release_items WHERE id=?", (item_id,)).fetchone()
-        intent = self.db.execute("SELECT * FROM release_external_intents WHERE id=? AND item_id=?", (intent_id,item_id)).fetchone()
-        if item is None or intent is None or intent["operation"] != "fixture_github_merge":
-            raise ValueError("merge observation requires the exact durable fixture merge intent")
-        request = json.loads(intent["exact_request"])
-        readiness = self.db.execute("SELECT outcome FROM release_operation_outcomes WHERE item_id=? AND attempt=? AND intent_id IN (SELECT id FROM release_external_intents WHERE item_id=? AND attempt=? AND operation='fixture_github_readiness')", (item_id,item["attempt"],item_id,item["attempt"])).fetchone()
-        if readiness is None or readiness[0] != "accepted":
-            raise ValueError("merge observation requires accepted readiness evidence")
-        expected = ReleaseExpectation(request["expected_head_sha"],request["base_sha"],request["policy_version"],request["candidate_sha"])
-        result = FixtureGitHubAdapter.observe_merge(observation,expected)
-        if result["outcome"] == "ambiguous" and result["reason"] not in {"not_merged_not_final", "merge_outcome_unknown"} and item["state"] == "intent":
-            self.resolve(item_id,owner,generation,"needs_review",token=token)
-        if result["outcome"] == "ambiguous" and result["reason"] in {"not_merged_not_final", "merge_outcome_unknown"}:
-            return {**result,"evidence_id":None,"item_state":self.db.execute("SELECT state FROM release_items WHERE id=?",(item_id,)).fetchone()[0]}
-        evidence_id = self._record_evidence(item_id,kind="merge-observation",issuer="fixture-github-contract",
-                                           exact_sha=request["expected_head_sha"],policy_version=request["policy_version"],
-                                           body={**result,"observation":observation},intent_id=intent_id,
-                                           owner=owner,generation=generation,token=token)
-        if result["outcome"] == "failed":
-            self.resolve(item_id,owner,generation,"failed",evidence_id=evidence_id,token=token)
-        return {**result,"evidence_id":evidence_id,"item_state":self.db.execute("SELECT state FROM release_items WHERE id=?",(item_id,)).fetchone()[0]}
+        if not self.enabled:
+            raise ValueError("release shadow mode is disabled")
+        if type(generation) is not int or generation < 1:
+            raise ValueError("invalid merge observation owner generation")
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            self._assert_not_stopped()
+            item = self.db.execute("SELECT * FROM release_items WHERE id=?", (item_id,)).fetchone()
+            if item is None:
+                raise ValueError("merge observation requires a registered release item")
+            payload = json.loads(item["payload"])
+            if not self._authorized_owner(owner,generation,payload["project_id"],token):
+                raise ValueError("merge observation requires the current authenticated supervisor generation")
+            intent = self.db.execute("SELECT * FROM release_external_intents WHERE id=? AND item_id=?", (intent_id,item_id)).fetchone()
+            if intent is None or intent["operation"] != "fixture_github_merge":
+                raise ValueError("merge observation requires the exact durable fixture merge intent")
+            if (item["owner"],item["generation"],intent["owner"],intent["generation"]) != (owner,generation,owner,generation):
+                raise ValueError("merge observation requires exact item and intent ownership")
+            if item["state"] not in {"intent","needs_review"}:
+                raise ValueError("merge observation requires an active or review item")
+            if item["state"] == "intent":
+                self._assert_live_owner(item,owner,generation)
+                self._assert_policy_and_hold(item)
+            exact_request = intent["exact_request"]
+            request = json.loads(exact_request)
+            request_digest = hashlib.sha256(json.dumps(request,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+            if (request_digest != intent["request_sha256"] or intent["attempt"] != item["attempt"] or
+                    intent["attempt"] != self.db.execute("SELECT attempt FROM release_items WHERE id=?",(item_id,)).fetchone()[0] or
+                    request.get("head_sha") != payload.get("head_sha") or
+                    request.get("expected_head_sha") != payload.get("head_sha") or
+                    request.get("base_sha") != payload.get("target_sha") or
+                    request.get("policy_version") != item["policy_version"] or
+                    type(request.get("candidate_sha")) is not str or
+                    not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})",request["candidate_sha"])):
+                raise ValueError("durable merge intent does not match the exact item attempt, owner, head, base, and policy")
+            if self.db.execute("SELECT 1 FROM release_operation_outcomes WHERE intent_id=?",(intent_id,)).fetchone():
+                raise ValueError("merge intent already has an immutable observed outcome")
+            readiness = self.db.execute("SELECT outcome FROM release_operation_outcomes WHERE item_id=? AND attempt=? AND intent_id IN (SELECT id FROM release_external_intents WHERE item_id=? AND attempt=? AND operation='fixture_github_readiness')", (item_id,item["attempt"],item_id,item["attempt"])).fetchone()
+            if readiness is None or readiness[0] != "accepted":
+                raise ValueError("merge observation requires accepted readiness evidence")
+            expected = ReleaseExpectation(request["expected_head_sha"],request["base_sha"],request["policy_version"],request["candidate_sha"])
+            result = FixtureGitHubAdapter.observe_merge(observation,expected)
+            # A review item without a committed merge outcome is an interrupted or
+            # legacy transaction. Never let a later observation turn it accepted.
+            if item["state"] == "needs_review" and result["outcome"] != "ambiguous":
+                result = {"outcome":"ambiguous","reason":"prior_interrupted_observation_requires_review"}
+            if result["reason"] not in {"not_merged_not_final", "merge_outcome_unknown"}:
+                evidence_id = str(uuid.uuid4())
+                encoded = json.dumps({**result,"observation":observation},sort_keys=True,separators=(",",":"))
+                digest = hashlib.sha256(encoded.encode()).hexdigest()
+                self.db.execute("INSERT INTO release_evidence(id,item_id,intent_id,attempt,kind,issuer,observed,exact_sha,policy_version,body,body_sha256) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    (evidence_id,item_id,intent_id,item["attempt"],"merge-observation","fixture-github-contract",self.clock(),request["expected_head_sha"],request["policy_version"],encoded,digest))
+                self.db.execute("INSERT INTO release_operation_outcomes VALUES(?,?,?,?,?,?,?,?)",
+                    (intent_id,item_id,item["attempt"],owner,generation,result["outcome"],evidence_id,self.clock()))
+                if result["outcome"] == "ambiguous" and item["state"] == "intent":
+                    self._transition(item_id,"needs_review",reason="ambiguous merge observation; locks retained")
+                elif result["outcome"] == "failed":
+                    self.db.execute("UPDATE release_items SET state='failed',updated=?,result=? WHERE id=? AND state='intent' AND owner=? AND generation=? AND attempt=?",
+                        (self.clock(),json.dumps({"evidence_id":evidence_id},sort_keys=True),item_id,owner,generation,item["attempt"]))
+                    self._audit("state_failed",item_id,{"evidence_id":evidence_id})
+                    self.db.execute("DELETE FROM release_locks WHERE item_id=? AND owner=? AND generation=?",(item_id,owner,generation))
+            else:
+                evidence_id = None
+            current = self.db.execute("SELECT state FROM release_items WHERE id=?",(item_id,)).fetchone()[0]
+            self.db.commit()
+            return {**result,"evidence_id":evidence_id,"item_state":current}
+        except BaseException:
+            self.db.rollback()
+            raise
 
     def record_fixture_ci_observation(self, item_id, owner, generation, *, token, run, candidate_sha):
         """Persist one naturally produced CI result bound to the release candidate."""

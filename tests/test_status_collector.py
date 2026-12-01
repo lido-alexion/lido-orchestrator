@@ -14,6 +14,30 @@ from lido_orchestrator.status_collector import main as collector_main
 
 
 class StatusCollectorTests(unittest.TestCase):
+    def test_schema_v3_dashboard_consumer_contract_is_bounded_and_json_safe(self):
+        """Generic consumers can read v3 without depending on private DB fields."""
+        with tempfile.TemporaryDirectory() as td:
+            path=Path(td)/"state.db"
+            db=sqlite3.connect(path)
+            db.executescript("CREATE TABLE supervisors(id TEXT); CREATE TABLE tasks(id TEXT,status TEXT);")
+            db.commit(); db.close()
+            status=collect_status(path, now=1000)
+            self.assertEqual(3, status["schema_version"])
+            self.assertEqual({"schema_version","observed_at","service","boot","reconciliation",
+                              "database","pending_counts","supervisors","event_integration","errors"},
+                             set(status))
+            for section, required in {
+                "service": {"state","observed_at","age_seconds","freshness","boot_enabled","restart_count"},
+                "boot": {"state","observed_at","age_seconds","freshness","enabled"},
+                "reconciliation": {"state","observed_at","age_seconds","freshness","last_success_at","cycle_count","version"},
+                "database": {"last_mutation_at","last_mutation_age_seconds"},
+            }.items():
+                self.assertTrue(required <= set(status[section]))
+            self.assertIsInstance(status["pending_counts"], dict)
+            self.assertIsInstance(status["supervisors"], list)
+            self.assertEqual("not_implemented", status["event_integration"])
+            json.dumps(status, allow_nan=False)
+
     def test_current_engine_schema_idle_health_and_privacy(self):
         with tempfile.TemporaryDirectory() as td:
             path=Path(td)/"state.db"

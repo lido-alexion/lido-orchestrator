@@ -47,10 +47,13 @@ class FixtureObservationTransport:
             return self._advisory("malformed_data", {"transport": self.transport_kind, "source": "caller_supplied_fixture", "authenticated": False}, _digest(snapshot), pagination_complete=None)
         digest = _digest(snapshot)
         provenance = {"transport": self.transport_kind, "source": "caller_supplied_fixture", "authenticated": False}
-        required = ("item_id", "attempt", "generation", "project_id", "repository", "pr_identity", "head_sha", "base_sha", "candidate_sha", "policy_version", "run_id", "required_checks", "required_approvals")
-        if any(k not in expected for k in required) or any(k not in snapshot for k in ("item_id", "attempt", "generation", "project_id", "repository", "pr_identity", "head_sha", "base_sha", "candidate_sha", "policy_version", "run_id")):
+        required = ("item_id", "attempt", "generation", "project_id", "repository", "pr_identity", "head_sha", "base_sha", "candidate_sha", "policy_version", "run_id", "run_attempt", "run_event", "run_target_sha", "required_checks", "required_approvals")
+        if any(k not in expected for k in required) or any(k not in snapshot for k in ("item_id", "attempt", "generation", "project_id", "repository", "pr_identity", "head_sha", "base_sha", "candidate_sha", "policy_version", "run_id", "run_attempt", "run_event", "run_target_sha")):
             return self._advisory("missing_data", provenance, digest, pagination_complete=None)
-        mismatches = [k for k in required if snapshot.get(k) != expected[k]]
+        # Python considers True == 1; identity and policy bindings must retain
+        # their JSON types as well as their values.
+        mismatches = [k for k in required if type(snapshot.get(k)) is not type(expected[k])
+                      or snapshot.get(k) != expected[k]]
         if mismatches:
             return self._advisory("identity_mismatch", provenance, digest, mismatches=mismatches, pagination_complete=snapshot.get("pagination_complete") is True)
         if not _valid_expected(expected):
@@ -95,7 +98,16 @@ class FixtureObservationTransport:
             classification = "pending_or_nonfinal"
         else:
             classification = "checks_reviews_and_run_final"
-        return self._advisory(classification, provenance, digest, run_id=snapshot["run_id"], checks=check_state, reviews=review_state, merge_observed=merged, candidate_merge_observed=candidate_merge, accepted=False)
+        # Normalized fixtures cannot establish GitHub's documented job/check
+        # relationship. Keep their historical result visible without calling
+        # a positive gate classification attempt-verified.
+        if classification == "candidate_checks_and_reviews_ready_merge_not_observed":
+            classification = "required_gate_unknown"
+        elif classification == "candidate_merge_observed":
+            classification = "candidate_merge_observed_with_unknown_gates"
+        return self._advisory(classification, provenance, digest, run_id=snapshot["run_id"], checks=check_state, reviews=review_state,
+                              check_attempt_attribution={"state":"unknown","reason":"normalized_fixture_has_no_attempt_job_linkage"},
+                              merge_observed=merged, candidate_merge_observed=candidate_merge, accepted=False)
 
     @staticmethod
     def _advisory(classification, provenance, digest, **details):
@@ -146,10 +158,27 @@ class GitHubReadOnlyObservationAdapter:
                 repository = {}
                 merge_queue_eligibility = {"state": "unknown", "reason": "repository_metadata_unavailable"}
             pr = self._one(f"{root}/pulls/{number}")
+            run = self._one(f"{root}/actions/runs/{expected['run_id']}")
+            # GitHub exposes jobs for one immutable run attempt. These rows can
+            # link to check runs via check_run_url; they do not prove more than
+            # that documented relationship and their own run/head identities.
+            jobs = None
+            jobs_error = None
+            try:
+                jobs = self._pages(f"{root}/actions/runs/{expected['run_id']}/attempts/{expected['run_attempt']}/jobs", collection="jobs")
+            except ObservationFailure as exc:
+                jobs_error = exc.classification
+            # PR readiness always belongs to the captured PR head. For a
+            # natural push run, collect a second, explicitly separate check
+            # set from the exact merged candidate SHA; never let head checks
+            # stand in for post-merge run checks.
             checks = self._pages(f"{root}/commits/{expected['head_sha']}/check-runs", collection="check_runs")
             statuses = self._pages(f"{root}/commits/{expected['head_sha']}/statuses", collection=None)
+            natural_push_identity = (run.get("event") == "push" and
+                run.get("head_sha") == expected["candidate_sha"] and run.get("head_branch") == expected["base_ref"])
+            post_merge_checks = self._pages(f"{root}/commits/{expected['candidate_sha']}/check-runs", collection="check_runs") if natural_push_identity else []
+            post_merge_statuses = self._pages(f"{root}/commits/{expected['candidate_sha']}/statuses", collection=None) if natural_push_identity else []
             reviews = self._pages(f"{root}/pulls/{number}/reviews", collection=None)
-            run = self._one(f"{root}/actions/runs/{expected['run_id']}")
             workflow_compatibility = self._workflow_merge_group_compatibility(root, expected)
             enforcement = self._enforcement(root, expected["base_ref"])
             deployment = None
@@ -159,7 +188,13 @@ class GitHubReadOnlyObservationAdapter:
                 deployments = self._pages(f"{root}/deployments/{expected['deployment_id']}/statuses", collection=None)
         except ObservationFailure as exc:
             return self._result(exc.classification, {}, error=str(exc), authenticated=True, pagination_complete=False)
-        raw = {"repository": repository, "pull_request": pr, "check_runs": checks, "statuses": statuses, "reviews": reviews, "workflow_run": run, "deployment": deployment, "deployment_statuses": deployments, "enforcement": enforcement, "merge_queue_eligibility": merge_queue_eligibility, "workflow_merge_group_compatibility": workflow_compatibility}
+        raw = {"repository": repository, "pull_request": pr, "check_runs": checks, "statuses": statuses,
+               "workflow_attempt_jobs": jobs, "workflow_attempt_jobs_error": jobs_error,
+               "post_merge_check_runs": post_merge_checks, "post_merge_statuses": post_merge_statuses,
+               "reviews": reviews, "workflow_run": run, "deployment": deployment,
+               "deployment_statuses": deployments, "enforcement": enforcement,
+               "merge_queue_eligibility": merge_queue_eligibility,
+               "workflow_merge_group_compatibility": workflow_compatibility}
         digest = _digest(raw)
         if any(key not in pr for key in ("number", "head", "base", "draft", "merged")) or type(pr.get("head")) is not dict or type(pr.get("base")) is not dict:
             return self._result("missing_data", raw, digest=digest, pagination_complete=True)
@@ -167,13 +202,14 @@ class GitHubReadOnlyObservationAdapter:
             return self._result("malformed_data", raw, digest=digest, pagination_complete=True)
         if type(pr["number"]) is not int:
             return self._result("malformed_data", raw, digest=digest, pagination_complete=True)
-        if any(key not in run for key in ("id", "run_attempt", "head_sha", "head_branch", "event", "status", "conclusion", "repository", "pull_requests")) or type(run.get("repository")) is not dict:
+        if any(key not in run for key in ("id", "run_attempt", "head_sha", "head_branch", "event", "status", "conclusion", "repository")) or type(run.get("repository")) is not dict:
             return self._result("missing_data", raw, digest=digest, pagination_complete=True)
-        if type(run["run_attempt"]) is not int or type(run["pull_requests"]) is not list or any(type(item) is not dict for item in run["pull_requests"]):
+        if type(run["run_attempt"]) is not int or ("pull_requests" in run and (type(run["pull_requests"]) is not list or any(type(item) is not dict for item in run["pull_requests"]))):
             return self._result("malformed_data", raw, digest=digest, pagination_complete=True)
         if deployment is not None and any(key not in deployment for key in ("id", "sha")):
             return self._result("missing_data", raw, digest=digest, pagination_complete=True)
-        identity = self._identity(pr, run, deployment, expected)
+        identity_unknowns = []
+        identity = self._identity(pr, run, deployment, expected, identity_unknowns)
         owner = repository.get("owner") if type(repository) is dict else None
         if type(repository.get("full_name")) is not str or repository["full_name"].casefold() != repo.casefold():
             identity.append("repository_full_name")
@@ -185,20 +221,33 @@ class GitHubReadOnlyObservationAdapter:
             identity.append("commit_status_sha")
         sources = expected.get("required_check_sources", {})
         if type(sources) is dict:
-            for row in checks:
-                configured = sources.get(row.get("name"))
-                app = row.get("app")
-                if configured is not None and (type(configured) is not dict or type(app) is not dict or str(app.get("id")) != str(configured.get("id")) or app.get("slug") != configured.get("slug")):
-                    identity.append("check_run_source")
+            # Both lists are commit-level snapshots. Validate the configured
+            # producer on every matching required check in both snapshots;
+            # names and a matching SHA do not establish producer identity.
+            for rows in (checks, post_merge_checks if natural_push_identity else []):
+                for row in rows:
+                    configured = sources.get(row.get("name"))
+                    app = row.get("app")
+                    if configured is not None and (type(configured) is not dict or type(app) is not dict or str(app.get("id")) != str(configured.get("id")) or app.get("slug") != configured.get("slug")):
+                        identity.append("check_run_source")
+        if natural_push_identity and any(row.get("head_sha") != expected["candidate_sha"] for row in post_merge_checks):
+            identity.append("post_merge_check_run_head_sha")
+        if natural_push_identity and any("sha" in row and row.get("sha") != expected["candidate_sha"] for row in post_merge_statuses):
+            identity.append("post_merge_commit_status_sha")
         if identity:
             return self._result("identity_mismatch", raw, digest=digest, mismatches=identity, authenticated=True, pagination_complete=True)
+        pre_attribution = self._attribute_attempt_checks(checks, jobs, expected, jobs_error)
+        post_attribution = (self._attribute_attempt_checks(post_merge_checks, jobs, expected, jobs_error)
+                            if natural_push_identity else {"state":"not_applicable"})
         mapped_checks = self._map_checks(checks, statuses, sources)
+        mapped_post_merge_checks = self._map_checks(post_merge_checks, post_merge_statuses, sources) if natural_push_identity else None
         review_state = self._map_reviews(reviews, pr, expected)
         workflow = {"status": run.get("status"), "conclusion": run.get("conclusion"), "run_id": str(run.get("id", "")), "run_attempt":run.get("run_attempt"), "head_sha": run.get("head_sha"), "head_branch":run.get("head_branch")}
         workflow["event"] = run.get("event")
+        natural_push = run.get("event") == "push" and run.get("head_sha") == expected["candidate_sha"] and run.get("head_branch") == expected["base_ref"]
         if expected.get("run_event") is not None and run.get("event") != expected["run_event"]:
             identity.append("run_event")
-        if expected.get("run_target_sha") is not None and run.get("head_sha") != expected["run_target_sha"]:
+        if run.get("head_sha") != expected["run_target_sha"]:
             identity.append("run_target_sha")
         if identity:
             return self._result("identity_mismatch", raw, digest=digest, mismatches=identity, authenticated=True, pagination_complete=True)
@@ -207,10 +256,21 @@ class GitHubReadOnlyObservationAdapter:
         merged_sha = pr.get("merge_commit_sha")
         draft_or_hold = pr["draft"] is True or expected["hold"] is True
         check_state = _check_state(expected["required_checks"], mapped_checks)
+        # Exact-attempt job links describe attribution only. They do not prove
+        # that other current required-name check runs or legacy statuses have
+        # been superseded, so aggregate gate state always uses the full snapshot.
+        post_merge_check_state = (_check_state(expected["required_checks"], mapped_post_merge_checks)
+                                  if natural_push_identity else {"state":"not_applicable", "required":{}})
+        check_attempt_attribution = pre_attribution
+        post_merge_attempt_attribution = post_attribution
         review_summary = _review_state(review_state, expected["required_approvals"])
         run_succeeded = workflow["status"] == "completed" and workflow["conclusion"] == "success"
-        natural_push = run.get("event") == "push" and run.get("head_sha") == expected["candidate_sha"] and run.get("head_branch") == expected["base_ref"]
-        if draft_or_hold:
+        gate_failure_observed = (check_state["state"] == "failure" or review_summary["state"] == "failure" or
+            workflow["conclusion"] in {"failure", "cancelled", "timed_out", "action_required"} or
+            (natural_push and post_merge_check_state["state"] == "failure"))
+        if gate_failure_observed:
+            classification = "candidate_merge_observed_with_gate_failure" if merged and merged_sha == expected["candidate_sha"] else "required_gate_failure"
+        elif draft_or_hold:
             classification = "draft_or_hold"
         elif review_summary.get("malformed", 0):
             classification = "malformed_data"
@@ -223,24 +283,35 @@ class GitHubReadOnlyObservationAdapter:
         elif natural_push and not merged:
             classification = "contradictory_merge_and_post_merge_run"
         elif natural_push:
-            classification = "natural_post_merge_push_run_observed" if run_succeeded else "natural_post_merge_push_run_with_unknown_gates"
+            all_gate_states = (check_state["state"], review_summary["state"],
+                               post_merge_check_state["state"])
+            if "failure" in all_gate_states or workflow["conclusion"] in {"failure", "cancelled", "timed_out", "action_required"}:
+                classification = "candidate_merge_observed_with_gate_failure"
+            elif run_succeeded and all(state in {"success", "satisfied"} for state in all_gate_states) and post_merge_attempt_attribution["state"] == "proven" and not identity_unknowns:
+                classification = "natural_post_merge_push_run_observed"
+            else:
+                classification = "natural_post_merge_push_run_with_unknown_gates"
         elif check_state["state"] == "failure" or review_summary["state"] == "failure" or workflow["conclusion"] in {"failure", "cancelled", "timed_out", "action_required"}:
             classification = "candidate_merge_observed_with_gate_failure" if merged else "required_gate_failure"
         elif merged and merged_sha == expected["candidate_sha"]:
-            classification = "candidate_merge_observed" if run_succeeded and check_state["state"] == "success" and review_summary["state"] == "satisfied" else "candidate_merge_observed_with_unknown_gates"
-        elif check_state["state"] != "success" or review_summary["state"] != "satisfied" or not run_succeeded:
+            classification = "candidate_merge_observed" if run_succeeded and check_state["state"] == "success" and review_summary["state"] == "satisfied" and check_attempt_attribution["state"] == "proven" and not identity_unknowns else "candidate_merge_observed_with_unknown_gates"
+        elif check_state["state"] != "success" or review_summary["state"] != "satisfied" or not run_succeeded or check_attempt_attribution["state"] != "proven" or identity_unknowns:
             classification = "required_gate_unknown"
         else:
             classification = "candidate_checks_and_reviews_ready_merge_not_observed"
         merge_group_readiness = self._merge_group_readiness(merge_queue_eligibility, workflow_compatibility)
-        if classification == "candidate_checks_and_reviews_ready_merge_not_observed" and merge_group_readiness["state"] != "eligible":
-            classification = "merge_queue_gate_ineligible" if merge_group_readiness["state"] == "ineligible" else "merge_queue_gate_unknown"
-        return self._result(classification, raw, digest=digest, pagination_complete=enforcement["state"] == "observed_inventory",
+        return self._result(classification, raw, digest=digest, pagination_complete=enforcement["state"] == "observed_inventory" and jobs is not None,
             item_id=expected["item_id"], attempt=expected["attempt"], generation=expected["generation"], project_id=expected["project_id"],
             repository=repo, pr_number=number, pr_identity=f"{repo}#{number}", head_ref=pr["head"]["ref"], base_ref=pr["base"]["ref"],
             head_sha=pr["head"]["sha"], base_sha=pr["base"]["sha"], merged_sha=merged_sha,
             candidate_sha=expected["candidate_sha"], policy_version=expected["policy_version"], run_id=str(run["id"]), checks=check_state,
-            reviews=review_summary, workflow_run=workflow, deployment=deployment, merge_observed=merged,
+            reviews=review_summary, workflow_run=workflow, post_merge_checks=post_merge_check_state,
+            check_attempt_attribution=check_attempt_attribution,
+            identity_unknowns=identity_unknowns,
+            post_merge_attempt_attribution=post_merge_attempt_attribution,
+            workflow_attempt_jobs={"state":"observed" if jobs is not None else "unknown", "count":len(jobs) if jobs is not None else None, "reason":jobs_error},
+            deployment=deployment, merge_observed=merged,
+            draft=pr["draft"], hold=expected["hold"], gate_failure_observed=gate_failure_observed,
             enforcement=enforcement, merge_queue_eligibility=merge_queue_eligibility,
             workflow_merge_group_compatibility=workflow_compatibility,
             merge_group_readiness=merge_group_readiness,
@@ -496,8 +567,9 @@ class GitHubReadOnlyObservationAdapter:
         return None
 
     @staticmethod
-    def _identity(pr, run, deployment, expected):
+    def _identity(pr, run, deployment, expected, unknowns=None):
         mismatches = []
+        unknowns = unknowns if unknowns is not None else []
         try:
             if pr.get("number") != expected["pr_number"]: mismatches.append("pr_number")
             if pr.get("head", {}).get("sha") != expected["head_sha"]: mismatches.append("head_sha")
@@ -516,7 +588,18 @@ class GitHubReadOnlyObservationAdapter:
             # It is only admitted as a distinct observation when its target SHA
             # is the captured candidate; it cannot stand in for the PR run.
             natural_push = run.get("event") == "push" and run.get("head_sha") == expected["candidate_sha"]
-            if not natural_push and not any(item.get("number") == expected["pr_number"] for item in run.get("pull_requests", [])): mismatches.append("run_pull_request")
+            if not natural_push:
+                associations = run.get("pull_requests")
+                if type(associations) is not list or not associations:
+                    unknowns.append("run_pull_request")
+                elif not all(type(item) is dict and type(item.get("number")) is int for item in associations):
+                    unknowns.append("run_pull_request")
+                elif any(type(item) is dict and type(item.get("number")) is int
+                         and type(expected["pr_number"]) is int
+                         and item.get("number") == expected["pr_number"] for item in associations):
+                    pass
+                else:
+                    mismatches.append("run_pull_request")
             if expected.get("deployment_id") is not None:
                 if type(deployment) is not dict or str(deployment.get("id")) != str(expected["deployment_id"]): mismatches.append("deployment_id")
                 if type(deployment) is not dict or deployment.get("sha") != expected["candidate_sha"]: mismatches.append("deployment_sha")
@@ -537,39 +620,127 @@ class GitHubReadOnlyObservationAdapter:
         for row in statuses:
             if type(row) is not dict or type(row.get("context")) is not str or not row["context"]:
                 continue
-            # Legacy commit statuses carry no authenticated check-run app
-            # identity. They cannot satisfy a source-bound required check.
-            if row["context"] in required_sources:
+            status_result = _check_result(row.get("state"))
+            # A legacy status cannot establish a source-bound success, but a
+            # failing or pending same-name status remains conflicting evidence.
+            if row["context"] in required_sources and status_result == "success":
                 continue
-            result[row["context"]] = _worse(result.get(row["context"]), _check_result(row.get("state")))
+            result[row["context"]] = _worse(result.get(row["context"]), status_result)
         return result
+
+    @staticmethod
+    def _attribute_attempt_checks(check_runs, jobs, expected, jobs_error):
+        """Prove only check-run/job links exposed by the exact-attempt jobs API."""
+        if jobs is None:
+            return {"state":"unknown", "reason":jobs_error or "attempt_jobs_unavailable",
+                    "required_check_count":len(expected["required_checks"]), "linked_check_count":0}
+        ids = set()
+        job_by_check = {}
+        for job in jobs:
+            jid, run_id, sha = job.get("id"), job.get("run_id"), job.get("head_sha")
+            if (type(jid) is not int or jid <= 0 or jid in ids or type(run_id) is not int or str(run_id) != str(expected["run_id"])
+                    or sha != expected["run_target_sha"]):
+                return {"state":"unknown", "reason":"malformed_or_mismatched_attempt_job_identity",
+                        "required_check_count":len(expected["required_checks"]), "linked_check_count":0}
+            ids.add(jid)
+            if "run_attempt" in job and (type(job.get("run_attempt")) is not int or job.get("run_attempt") != expected["run_attempt"]):
+                return {"state":"unknown", "reason":"attempt_job_attempt_mismatch",
+                        "required_check_count":len(expected["required_checks"]), "linked_check_count":0}
+            url = job.get("check_run_url")
+            if type(url) is not str:
+                return {"state":"unknown", "reason":"attempt_job_check_run_link_missing",
+                        "required_check_count":len(expected["required_checks"]), "linked_check_count":0}
+            parsed = urlparse(url)
+            match = re.fullmatch(r"/repos/[^/]+/[^/]+/check-runs/(\d+)", parsed.path)
+            expected_check_path = "/repos/" + expected["repository"] + "/check-runs/"
+            if (parsed.scheme not in ("", "https") or parsed.netloc not in ("", "api.github.com")
+                    or parsed.query or parsed.fragment or not match
+                    or not parsed.path.casefold().startswith(expected_check_path.casefold())):
+                return {"state":"unknown", "reason":"attempt_job_check_run_link_malformed",
+                        "required_check_count":len(expected["required_checks"]), "linked_check_count":0}
+            job_by_check.setdefault(int(match.group(1)), []).append(job)
+        checks_by_id = {}
+        for row in check_runs:
+            cid = row.get("id")
+            if type(cid) is not int or cid <= 0 or cid in checks_by_id:
+                return {"state":"unknown", "reason":"check_run_identity_missing_or_duplicate",
+                        "required_check_count":len(expected["required_checks"]), "linked_check_count":0}
+            checks_by_id[cid] = row
+        matched = []
+        for name in expected["required_checks"]:
+            rows = [row for row in check_runs if row.get("name") == name]
+            if not rows:
+                return {"state":"unknown", "reason":"required_check_run_missing", "checks":matched,
+                        "required_check_count":len(expected["required_checks"]), "linked_check_count":len(matched)}
+            linked_rows = [row for row in rows if job_by_check.get(row.get("id"))]
+            if len(rows) != 1 or len(linked_rows) != 1 or len(job_by_check.get(linked_rows[0].get("id"), [])) != 1:
+                return {"state":"unknown", "reason":"required_check_run_missing_or_ambiguous", "checks":matched,
+                        "required_check_count":len(expected["required_checks"]), "linked_check_count":len(matched),
+                        "duplicate_check_run_count":len(rows), "attempt_linked_check_run_count":len(linked_rows)}
+            for row in linked_rows:
+                if row.get("status") != "completed" or row.get("conclusion") != "success":
+                    reason = ("required_check_run_skipped" if row.get("status") == "completed" and row.get("conclusion") == "skipped"
+                              else "required_check_run_not_successful")
+                    return {"state":"unknown", "reason":reason, "checks":matched,
+                            "required_check_count":len(expected["required_checks"]), "linked_check_count":len(matched),
+                            "skipped_check_run_count":sum(1 for item in rows if item.get("conclusion") == "skipped")}
+                linked = job_by_check.get(row["id"], [])
+                if len(linked) != 1:
+                    return {"state":"unknown", "reason":"required_check_job_link_missing_or_ambiguous", "checks":matched,
+                            "required_check_count":len(expected["required_checks"]), "linked_check_count":len(matched)}
+                job = linked[0]
+                # The URL binds the job to a check-run ID, but the API can
+                # expose a mismatched name across those objects. Require the
+                # exact name binding too; otherwise an unrelated successful
+                # job could be attributed to a required check.
+                if job.get("name") != row.get("name"):
+                    return {"state":"unknown", "reason":"required_check_job_name_mismatch", "checks":matched,
+                            "required_check_count":len(expected["required_checks"]), "linked_check_count":len(matched)}
+                if job.get("status") != "completed" or job.get("conclusion") != "success":
+                    return {"state":"unknown", "reason":"required_check_job_not_successful", "checks":matched,
+                            "required_check_count":len(expected["required_checks"]), "linked_check_count":len(matched)}
+                matched.append({"check_run_id":row["id"], "job_id":job["id"], "name":name})
+        return {"state":"proven", "reason":"exact_attempt_jobs_linked_to_required_check_runs", "checks":matched,
+                "required_check_count":len(expected["required_checks"]), "linked_check_count":len(matched)}
 
     @staticmethod
     def _map_reviews(rows, pr, expected):
         latest = {}
         conflicts = set()
+        malformed_rows = 0
+        valid_states = {"APPROVED", "CHANGES_REQUESTED", "DISMISSED", "COMMENTED"}
+        if type(rows) is not list:
+            return {"approvals": 0, "reviewers": 0, "changes_requested": False,
+                    "complete": False, "conflicts": 0, "malformed": 1}
         for row in rows:
-            if type(row) is not dict or type(row.get("user")) is not dict or type(row["user"].get("id")) not in (int, str):
+            if type(row) is not dict:
+                malformed_rows += 1
                 continue
-            uid = str(row["user"]["id"])
+            state = row.get("state")
+            user = row.get("user")
             submitted = row.get("submitted_at")
-            if not _valid_timestamp(submitted):
-                conflicts.add(uid)
+            uid_value = user.get("id") if type(user) is dict else None
+            valid_uid = ((type(uid_value) is int and uid_value > 0) or
+                         (type(uid_value) is str and bool(uid_value.strip())))
+            if (type(state) is not str or state not in valid_states or not valid_uid or not _valid_timestamp(submitted) or
+                    (state in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"} and
+                     (type(row.get("commit_id")) is not str or not SHA.fullmatch(row["commit_id"])) )):
+                malformed_rows += 1
                 continue
+            uid = str(uid_value)
             submitted = _timestamp_key(submitted)
             # GitHub COMMENTED reviews are annotations, not a new approval
             # decision; they do not dismiss an earlier approval. DISMISSED
             # and CHANGES_REQUESTED remain effective review decisions.
-            if row.get("state") not in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}:
+            if state == "COMMENTED":
                 continue
             current = latest.get(uid)
             if current is None or submitted > current[0]:
-                latest[uid] = (submitted, row.get("state"), row.get("commit_id"))
-            elif submitted == current[0] and (row.get("state"), row.get("commit_id")) != current[1:]:
+                latest[uid] = (submitted, state, row.get("commit_id"))
+            elif submitted == current[0] and (state, row.get("commit_id")) != current[1:]:
                 conflicts.add(uid)
         approvals = sum(1 for uid, (_, state, sha) in latest.items() if uid not in conflicts and state == "APPROVED" and sha == expected["head_sha"])
-        malformed = sum(1 for row in rows if type(row) is dict and row.get("state") in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"} and not _valid_timestamp(row.get("submitted_at")))
-        return {"approvals": approvals, "reviewers": len(latest), "changes_requested": any(uid not in conflicts and state == "CHANGES_REQUESTED" for uid, (_, state, _) in latest.items()), "complete": True, "conflicts": len(conflicts), "malformed": malformed}
+        return {"approvals": approvals, "reviewers": len(latest), "changes_requested": any(uid not in conflicts and state == "CHANGES_REQUESTED" for uid, (_, state, _) in latest.items()), "complete": malformed_rows == 0, "conflicts": len(conflicts), "malformed": malformed_rows}
 
     @staticmethod
     def _map_deployment(deployment, statuses, expected):
@@ -611,7 +782,14 @@ def _valid_expected(expected):
         if type(expected.get(key)) is not str or not SHA.fullmatch(expected[key]): return False
     return (type(expected.get("attempt")) is int and expected["attempt"] >= 1 and type(expected.get("generation")) is int and expected["generation"] >= 1
         and type(expected.get("required_checks")) is list and bool(expected["required_checks"]) and all(type(c) is str and c for c in expected["required_checks"]) and len(set(expected["required_checks"])) == len(expected["required_checks"])
-        and type(expected.get("required_approvals")) is int and expected["required_approvals"] >= 1)
+        # This is the separately configured project/supervisor policy value.
+        # Zero is valid only when explicitly present as an integer; callers
+        # that omit it are malformed and the coordinator's default remains 1.
+        and type(expected.get("required_approvals")) is int and expected["required_approvals"] >= 0
+        and type(expected.get("run_id")) is str and bool(expected["run_id"])
+        and type(expected.get("run_attempt")) is int and expected["run_attempt"] >= 1
+        and type(expected.get("run_event")) is str and bool(expected["run_event"])
+        and type(expected.get("run_target_sha")) is str and SHA.fullmatch(expected["run_target_sha"]))
 
 
 def _workflow_supports_merge_group(text):
@@ -669,6 +847,7 @@ def _valid_rest_expected(e):
         and source.get("id") is not None and type(source.get("slug")) is str and source["slug"] for name, source in sources.items())
     return (_valid_expected(e) and deployment_identity_valid and sources_valid and all(type(e.get(k)) is str and e[k] for k in ("item_id", "project_id", "policy_version", "run_id", "run_event", "head_ref", "base_ref", "pr_identity"))
         and type(e.get("run_attempt")) is int and e["run_attempt"] >= 1
+        and type(e.get("run_target_sha")) is str and SHA.fullmatch(e["run_target_sha"])
         and e["pr_identity"] == f"{e.get('repository')}#{e.get('pr_number')}" and type(e.get("hold")) is bool
         and re.fullmatch(r"[1-9][0-9]*", e["run_id"])
         and type(e.get("pr_number")) is int and e["pr_number"] > 0 and type(e.get("repository")) is str
@@ -677,7 +856,8 @@ def _valid_rest_expected(e):
 
 def _check_result(value):
     if type(value) is not str: return "pending"
-    if value in {"success", "neutral", "skipped"}: return "success"
+    if value in {"success", "neutral"}: return "success"
+    if value == "skipped": return "pending"
     if value in {"failure", "cancelled", "timed_out", "action_required", "error"}: return "failure"
     return "pending"
 
@@ -696,8 +876,17 @@ def _check_state(required, found):
 
 
 def _review_state(reviews, required):
+    if type(reviews) is not dict:
+        return {"state": "unknown", "required": required}
     approvals = reviews.get("approvals") if type(reviews) is dict else None
-    state = "unknown" if type(approvals) is not int or reviews.get("conflicts", 0) or reviews.get("malformed", 0) else "failure" if reviews.get("changes_requested") is True else "satisfied" if approvals >= required else "unknown"
+    valid = (type(required) is int and required >= 0 and type(reviews) is dict and
+             reviews.get("complete") is True and type(approvals) is int and approvals >= 0 and
+             type(reviews.get("conflicts")) is int and reviews["conflicts"] >= 0 and
+             type(reviews.get("malformed")) is int and reviews["malformed"] >= 0 and
+             type(reviews.get("changes_requested")) is bool and
+             type(reviews.get("reviewers")) is int and reviews["reviewers"] >= 0 and
+             reviews["approvals"] <= reviews["reviewers"])
+    state = "unknown" if not valid or reviews["conflicts"] or reviews["malformed"] else "failure" if reviews["changes_requested"] else "satisfied" if approvals >= required else "unknown"
     return {**reviews, "state": state, "required": required}
 
 

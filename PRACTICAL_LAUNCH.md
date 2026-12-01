@@ -92,6 +92,8 @@ The generic merge queue assessment is advisory and fail-closed: a public organiz
 
 Candidate verification uses mocked provider responses only. A real read-only shadow pilot has not run: it requires separate explicit operator approval for one repository/account and an operator-supplied scoped read-only GitHub App user/installation credential on stdin. Keep account approval, scoped credential, and repository-specific review distinct from local candidate readiness.
 
+The observer keeps PR-head and candidate-SHA checks separate and verifies configured source app IDs/slugs. It also reads the documented exact-attempt Actions jobs endpoint and attributes a required check only through a returned job's exact `check_run_url`, matching run/head identity, and successful completion. Missing, duplicate, inaccessible, skipped, or malformed job linkage remains unknown. The normalized capture preserves pre-merge and post-merge attribution separately; positive readiness requires the applicable attribution to be proven. Merge-queue eligibility remains a separate field. All observations remain advisory and do not accept a release.
+
 1. An independent operator authorizes one repository and writes its exact immutable PR, ref/SHA, run, project, attempt/generation, and approved policy identity to a private expected file.
 2. Rehearse the same identity shape with mocked responses and a disposable SQLite database. Confirm advisory-only output and unknown handling for inaccessible or incomplete evidence.
 3. If separately authorized, use an operator-supplied read-only GitHub App user/installation token on stdin with only required read grants. Confirm exact endpoint access and pagination; do not rerun workflows or alter repository settings.
