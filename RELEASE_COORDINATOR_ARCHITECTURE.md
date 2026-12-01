@@ -160,4 +160,4 @@ The observed branch protection and effective rules are provider enforcement inve
 
 #### Candidate inventory and reconstruction
 
-`RELEASE_INVENTORY.sha256` covers the allowlisted candidate files other than the manifest itself. It deliberately excludes `.git`, local databases, raw connector captures, credentials, private adapters, and private operational history. Independent reconstruction instructions and the review patch are maintained outside the public export. The candidate is based on core `b546f57`; the v3 dashboard/status contract and existing supervisor, callback, and cleanup behavior remain part of the preserved core.
+`RELEASE_INVENTORY.sha256` covers the allowlisted candidate files other than the manifest itself. It deliberately excludes `.git`, local databases, raw connector captures, credentials, private adapters, and private operational history. The v3 status contract and existing supervisor, callback, and cleanup behavior remain part of the public package.
