@@ -166,7 +166,13 @@ def validate_snapshot(snapshot):
 
 
 def _open_directory(path):
-    """Open an absolute directory without following any symlink component."""
+    """Open an absolute directory without following symlinks in its path.
+
+    Pin ancestors with O_PATH so path traversal needs search permission but
+    does not request read permission on directories that are not published to.
+    Reopen the exact final directory O_RDONLY: publication reads the previous
+    snapshot and fsyncs this directory after atomic replacement.
+    """
     if not isinstance(path, (str, os.PathLike)):
         raise SnapshotPublicationError("publication directory must be a fixed path")
     raw = os.fspath(path)
@@ -175,10 +181,15 @@ def _open_directory(path):
     parts = [part for part in raw.split(os.sep) if part]
     if not parts or any(part in {".", ".."} for part in parts):
         raise SnapshotPublicationError("publication directory path is not canonical")
-    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    path_only = getattr(os, "O_PATH", None)
+    if path_only is None:
+        raise SnapshotPublicationError("secure path-only directory traversal unavailable")
+    fd = os.open("/", path_only | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
-        for part in parts:
-            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+        for index, part in enumerate(parts):
+            leaf = index == len(parts) - 1
+            flags = (os.O_RDONLY if leaf else path_only) | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+            next_fd = os.open(part, flags, dir_fd=fd)
             os.close(fd)
             fd = next_fd
         info = os.fstat(fd)
