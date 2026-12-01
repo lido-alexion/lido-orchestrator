@@ -621,6 +621,57 @@ class GitHubObservationAdversarialTests(unittest.TestCase):
         self.assertEqual(0,attribution["linked_check_count"])
         self.assertEqual(2,attribution["required_check_count"])
 
+    def test_conflicting_duplicate_check_still_fails_aggregate_gate_and_attribution(self):
+        path="/repos/acme/widget/commits/"+"b"*40+"/check-runs?per_page=100&page=1"
+        self.expected["hold"] = True
+        def stale_failure(rows):
+            old=dict(rows[path].body["check_runs"][0])
+            old.update(id=90,status="completed",conclusion="failure")
+            rows[path].body["check_runs"].append(old)
+        result=self.observe(stale_failure)
+        self.assertEqual("failure",result["checks"]["state"])
+        self.assertEqual("unknown",result["check_attempt_attribution"]["state"])
+        self.assertEqual("required_gate_failure",result["classification"])
+        self.assertFalse(result["authoritative_acceptance"])
+        self.assertFalse(result["provider_write_authorized"])
+
+    def test_two_failed_exact_attempt_links_do_not_hide_conflicting_required_row(self):
+        check_path="/repos/acme/widget/commits/"+"b"*40+"/check-runs?per_page=100&page=1"
+        jobs_path="/repos/acme/widget/actions/runs/99/attempts/1/jobs?per_page=100&page=1"
+        def conflicting_links(rows):
+            rows[check_path].body["check_runs"].append({"id":90,"name":"build","head_sha":"b"*40,"status":"completed","conclusion":"failure"})
+            for jid in (103,104):
+                rows[jobs_path]["jobs"].append({"id":jid,"run_id":99,"head_sha":"b"*40,"name":"build","status":"completed","conclusion":"failure","check_run_url":"https://api.github.com/repos/acme/widget/check-runs/90"})
+        result=self.observe(conflicting_links)
+        self.assertEqual("failure",result["checks"]["state"])
+        self.assertEqual("required_gate_failure",result["classification"])
+        self.assertEqual("unknown",result["check_attempt_attribution"]["state"])
+        self.assertEqual("required_check_run_missing_or_ambiguous",result["check_attempt_attribution"]["reason"])
+        self.assertEqual(2,result["check_attempt_attribution"]["duplicate_check_run_count"])
+        self.assertEqual(2,result["check_attempt_attribution"]["attempt_linked_check_run_count"])
+
+    def test_unbound_failing_legacy_status_remains_in_aggregate_gate(self):
+        path="/repos/acme/widget/commits/"+"b"*40+"/statuses?per_page=100&page=1"
+        self.expected["required_check_sources"]={"build":{"id":1,"slug":"actions"}}
+        def failing_status(rows):
+            check_path="/repos/acme/widget/commits/"+"b"*40+"/check-runs?per_page=100&page=1"
+            rows[check_path].body["check_runs"][0]["app"]={"id":1,"slug":"actions"}
+            rows[path].append({"context":"build","state":"failure","sha":"b"*40})
+        result=self.observe(failing_status)
+        self.assertEqual("failure",result["checks"]["state"])
+        self.assertEqual("required_gate_failure",result["classification"])
+
+    def test_two_attempt_linked_same_name_checks_remain_ambiguous(self):
+        check_path="/repos/acme/widget/commits/"+"b"*40+"/check-runs?per_page=100&page=1"
+        jobs_path="/repos/acme/widget/actions/runs/99/attempts/1/jobs?per_page=100&page=1"
+        def two_links(rows):
+            rows[check_path].body["check_runs"].append({"id":12,"name":"build","head_sha":"b"*40,"status":"completed","conclusion":"success"})
+            rows[jobs_path]["jobs"].append({"id":103,"run_id":99,"head_sha":"b"*40,"name":"build","status":"completed","conclusion":"success","check_run_url":"https://api.github.com/repos/acme/widget/check-runs/12"})
+        result=self.observe(two_links)
+        self.assertEqual("required_gate_unknown",result["classification"])
+        self.assertEqual("required_check_run_missing_or_ambiguous",result["check_attempt_attribution"]["reason"])
+        self.assertEqual(2,result["check_attempt_attribution"]["attempt_linked_check_run_count"])
+
     def test_merge_queue_gate_is_separate_from_candidate_readiness(self):
         self.expected.pop("required_workflows")
         result=self.observe()
@@ -830,6 +881,7 @@ class DryRunSchedulerRestartTests(unittest.TestCase):
                 "mismatches":["base_ref","run_target_sha","private-provider-value"],
                 "check_attempt_attribution":{"state":"unknown","reason":"required_check_job_name_mismatch",
                     "required_check_count":5,"linked_check_count":2,"checks":[{"name":"private check"}]},
+                "reviews":{"state":"unknown","approvals":2,"reviewers":3,"conflicts":1,"malformed":0,"complete":True},
                 "post_merge_attempt_attribution":{"state":"unknown","reason":"required_check_run_skipped",
                     "required_check_count":5,"linked_check_count":3,"skipped_check_run_count":1},
                 "provenance":{"transport":"injected_authenticated_get","source":"injected_get_callable"}}
@@ -840,6 +892,8 @@ class DryRunSchedulerRestartTests(unittest.TestCase):
             self.assertEqual(["base_ref","run_target_sha"],summary["identity_mismatches"])
             self.assertEqual("required_check_job_name_mismatch",summary["check_attempt_attribution"]["reason"])
             self.assertEqual(2,summary["check_attempt_attribution"]["linked_check_count"])
+            self.assertEqual("conflicting_review_records",summary["reviews"]["reason"])
+            self.assertEqual(1,summary["reviews"]["conflicts"])
             self.assertEqual("required_check_run_skipped",summary["post_merge_attempt_attribution"]["reason"])
             encoded=json.dumps(summary)
             self.assertNotIn("private-provider-value",encoded)
@@ -854,6 +908,11 @@ class DryRunSchedulerRestartTests(unittest.TestCase):
             safe=rc.record_observation_capture(malformed,source="synthetic",observer="malformed",
                 captured_at="2026-01-01T00:02:00Z",authentication="fixture",input_sha256="e"*64)
             self.assertEqual({"state":"unknown"},safe["summary"]["check_attempt_attribution"])
+            self.assertEqual("conflicting_review_records",safe["summary"]["reviews"]["reason"])
+            no_reviews=dict(malformed); no_reviews.pop("reviews")
+            unavailable=rc.record_observation_capture(no_reviews,source="synthetic",observer="review-unavailable",
+                captured_at="2026-01-01T00:03:00Z",authentication="fixture",input_sha256="a"*64)
+            self.assertEqual({"state":"unknown","reason":"review_records_unavailable"},unavailable["summary"]["reviews"])
 
     def test_live_observation_schedule_persists_capture_and_deduplicates_restart(self):
         with tempfile.TemporaryDirectory() as directory:

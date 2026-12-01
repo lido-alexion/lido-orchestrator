@@ -1382,7 +1382,8 @@ class ReleaseCoordinator:
             reason=value.get("reason")
             if type(reason) is str and reason in attribution_reasons:
                 clean["reason"]=reason
-            for key in ("required_check_count","linked_check_count","skipped_check_run_count"):
+            for key in ("required_check_count","linked_check_count","skipped_check_run_count",
+                        "duplicate_check_run_count","attempt_linked_check_run_count"):
                 count=value.get(key)
                 if type(count) is int and 0 <= count <= 100:
                     clean[key]=count
@@ -1407,7 +1408,26 @@ class ReleaseCoordinator:
             value=result.get(key)
             state=value.get("state") if type(value) is dict else None
             if type(state) is str and state in {"success","failure","pending","unknown","satisfied","not_satisfied","not_applicable","observed"}:
-                sanitized[key]={"state":state}
+                summary={"state":state}
+                if key == "reviews":
+                    for count_key in ("approvals", "reviewers", "conflicts", "malformed", "required"):
+                        count=value.get(count_key)
+                        if type(count) is int and 0 <= count <= 100:
+                            summary[count_key]=count
+                    if type(value.get("complete")) is bool:
+                        summary["complete"]=value["complete"]
+                    if type(value.get("conflicts")) is int and value["conflicts"] > 0:
+                        summary["reason"]="conflicting_review_records"
+                    elif type(value.get("malformed")) is int and value["malformed"] > 0:
+                        summary["reason"]="malformed_review_records"
+                    elif value.get("complete") is not True:
+                        summary["reason"]="review_records_incomplete"
+                    elif (type(value.get("approvals")) is int and type(value.get("required")) is int
+                          and value["approvals"] < value["required"]):
+                        summary["reason"]="insufficient_review_approvals"
+                sanitized[key]=summary
+        if "reviews" not in sanitized:
+            sanitized["reviews"]={"state":"unknown","reason":"review_records_unavailable"}
         for key in ("merge_observed","candidate_merge_observed","external_merge_observed","gate_failure_observed"):
             if type(result.get(key)) is bool:
                 sanitized[key]=result[key]

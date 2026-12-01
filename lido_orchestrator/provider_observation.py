@@ -256,6 +256,9 @@ class GitHubReadOnlyObservationAdapter:
         merged_sha = pr.get("merge_commit_sha")
         draft_or_hold = pr["draft"] is True or expected["hold"] is True
         check_state = _check_state(expected["required_checks"], mapped_checks)
+        # Exact-attempt job links describe attribution only. They do not prove
+        # that other current required-name check runs or legacy statuses have
+        # been superseded, so aggregate gate state always uses the full snapshot.
         post_merge_check_state = (_check_state(expected["required_checks"], mapped_post_merge_checks)
                                   if natural_push_identity else {"state":"not_applicable", "required":{}})
         check_attempt_attribution = pre_attribution
@@ -617,11 +620,12 @@ class GitHubReadOnlyObservationAdapter:
         for row in statuses:
             if type(row) is not dict or type(row.get("context")) is not str or not row["context"]:
                 continue
-            # Legacy commit statuses carry no authenticated check-run app
-            # identity. They cannot satisfy a source-bound required check.
-            if row["context"] in required_sources:
+            status_result = _check_result(row.get("state"))
+            # A legacy status cannot establish a source-bound success, but a
+            # failing or pending same-name status remains conflicting evidence.
+            if row["context"] in required_sources and status_result == "success":
                 continue
-            result[row["context"]] = _worse(result.get(row["context"]), _check_result(row.get("state")))
+            result[row["context"]] = _worse(result.get(row["context"]), status_result)
         return result
 
     @staticmethod
@@ -668,10 +672,12 @@ class GitHubReadOnlyObservationAdapter:
             if not rows:
                 return {"state":"unknown", "reason":"required_check_run_missing", "checks":matched,
                         "required_check_count":len(expected["required_checks"]), "linked_check_count":len(matched)}
-            if len(rows) != 1:
+            linked_rows = [row for row in rows if job_by_check.get(row.get("id"))]
+            if len(rows) != 1 or len(linked_rows) != 1 or len(job_by_check.get(linked_rows[0].get("id"), [])) != 1:
                 return {"state":"unknown", "reason":"required_check_run_missing_or_ambiguous", "checks":matched,
-                        "required_check_count":len(expected["required_checks"]), "linked_check_count":len(matched)}
-            for row in rows:
+                        "required_check_count":len(expected["required_checks"]), "linked_check_count":len(matched),
+                        "duplicate_check_run_count":len(rows), "attempt_linked_check_run_count":len(linked_rows)}
+            for row in linked_rows:
                 if row.get("status") != "completed" or row.get("conclusion") != "success":
                     reason = ("required_check_run_skipped" if row.get("status") == "completed" and row.get("conclusion") == "skipped"
                               else "required_check_run_not_successful")
