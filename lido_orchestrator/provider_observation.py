@@ -652,6 +652,12 @@ class GitHubReadOnlyObservationAdapter:
                 if len(linked) != 1:
                     return {"state":"unknown", "reason":"required_check_job_link_missing_or_ambiguous", "checks":matched}
                 job = linked[0]
+                # The URL binds the job to a check-run ID, but the API can
+                # expose a mismatched name across those objects. Require the
+                # exact name binding too; otherwise an unrelated successful
+                # job could be attributed to a required check.
+                if job.get("name") != row.get("name"):
+                    return {"state":"unknown", "reason":"required_check_job_name_mismatch", "checks":matched}
                 if job.get("status") != "completed" or job.get("conclusion") != "success":
                     return {"state":"unknown", "reason":"required_check_job_not_successful", "checks":matched}
                 matched.append({"check_run_id":row["id"], "job_id":job["id"], "name":name})

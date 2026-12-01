@@ -517,6 +517,38 @@ class GitHubObservationAdversarialTests(unittest.TestCase):
         result,_=self.observe_with_calls(no_jobs)
         self.assertEqual("required_gate_unknown",result["classification"])
 
+    def test_required_check_attribution_requires_exact_job_name_binding(self):
+        jobs_path="/repos/acme/widget/actions/runs/99/attempts/1/jobs?per_page=100&page=1"
+        check_path="/repos/acme/widget/commits/"+"b"*40+"/check-runs?per_page=100&page=1"
+
+        def renamed_linked_job(rows):
+            rows[jobs_path]["jobs"][0]["name"]="unrelated"
+
+        result=self.observe(renamed_linked_job)
+        self.assertEqual("required_gate_unknown",result["classification"])
+        self.assertEqual("unknown",result["check_attempt_attribution"]["state"])
+
+        def duplicate_named_check_linked_to_unrelated_job(rows):
+            rows[check_path].body["check_runs"].append({"id":12,"name":"build","head_sha":"b"*40,"status":"completed","conclusion":"success"})
+            rows[jobs_path]["jobs"].append({"id":103,"run_id":99,"head_sha":"b"*40,"name":"unrelated","status":"completed","conclusion":"success","check_run_url":"https://api.github.com/repos/acme/widget/check-runs/12"})
+
+        result=self.observe(duplicate_named_check_linked_to_unrelated_job)
+        self.assertEqual("required_gate_unknown",result["classification"])
+        self.assertEqual("unknown",result["check_attempt_attribution"]["state"])
+
+    def test_natural_push_requires_exact_post_merge_job_name_binding(self):
+        self.expected["run_event"]="push"
+        self.expected["run_target_sha"]="c"*40
+        def push_with_renamed_job(rows):
+            rows["/repos/acme/widget/actions/runs/99"].update(event="push",head_sha="c"*40,head_branch="main",pull_requests=[])
+            rows["/repos/acme/widget/pulls/17"].update(merged=True,merge_commit_sha="c"*40)
+            rows["/repos/acme/widget/actions/runs/99/attempts/1/jobs?per_page=100&page=1"]["jobs"]=[
+                {"id":201,"run_id":99,"head_sha":"c"*40,"name":"unrelated","status":"completed","conclusion":"success","check_run_url":"https://api.github.com/repos/acme/widget/check-runs/20"},
+                {"id":202,"run_id":99,"head_sha":"c"*40,"name":"unit","status":"completed","conclusion":"success","check_run_url":"https://api.github.com/repos/acme/widget/check-runs/21"}]
+        result=self.observe(push_with_renamed_job)
+        self.assertEqual("natural_post_merge_push_run_with_unknown_gates",result["classification"])
+        self.assertEqual("unknown",result["post_merge_attempt_attribution"]["state"])
+
     def test_merge_queue_gate_is_separate_from_candidate_readiness(self):
         self.expected.pop("required_workflows")
         result=self.observe()
