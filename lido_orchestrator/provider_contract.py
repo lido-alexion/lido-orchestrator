@@ -72,18 +72,46 @@ class FixtureGitHubAdapter:
     def observe_merge(observation: dict, expected: ReleaseExpectation) -> dict:
         if type(observation) is not dict:
             return {"outcome": "ambiguous", "reason": "malformed_observation"}
-        if observation.get("head_sha") != expected.head_sha or observation.get("base_sha") != expected.base_sha:
-            return {"outcome": "ambiguous", "reason": "head_or_base_drift"}
+        if set(observation) - {"head_sha", "base_sha", "policy_version", "competing_actor", "merged", "merged_sha", "final", "no_effect"}:
+            return {"outcome": "ambiguous", "reason": "unexpected_observation_field"}
+        # Model the merge boundary as one atomic compare-and-apply over the
+        # complete captured identity. Missing values are unknown, never equal.
+        if (observation.get("head_sha"), observation.get("base_sha"), observation.get("policy_version")) != (
+            expected.head_sha, expected.base_sha, expected.policy_version
+        ):
+            return {"outcome": "ambiguous", "reason": "head_base_or_policy_drift"}
+        if "competing_actor" in observation and observation["competing_actor"] is not False:
+            reason = "competing_actor" if observation["competing_actor"] is True else "malformed_competing_actor"
+            return {"outcome": "ambiguous", "reason": reason}
+        merged = observation.get("merged")
+        final = observation.get("final")
+        no_effect = observation.get("no_effect")
         merged_sha = observation.get("merged_sha")
-        if merged_sha is None and observation.get("merged") is False and observation.get("final") is True and observation.get("no_effect") is True:
-            return {"outcome": "failed", "reason": "not_merged"}
-        if merged_sha is None and observation.get("merged") is False:
-            return {"outcome": "ambiguous", "reason": "not_merged_not_final"}
-        if merged_sha == expected.candidate_sha and observation.get("merged") is True:
-            return {"outcome": "accepted", "reason": "exact_expected_merge", "merged_sha": merged_sha}
-        if observation.get("merged") is True:
+        if type(merged) is not bool:
+            return {"outcome": "ambiguous", "reason": "malformed_merged"}
+        if "final" in observation and type(final) is not bool:
+            return {"outcome": "ambiguous", "reason": "malformed_final"}
+        if "no_effect" in observation and type(no_effect) is not bool:
+            return {"outcome": "ambiguous", "reason": "malformed_no_effect"}
+        if "merged_sha" in observation and (type(merged_sha) is not str or not SHA.fullmatch(merged_sha)):
+            return {"outcome": "ambiguous", "reason": "malformed_merged_sha"}
+        if merged:
+            # A positive result is terminal only when no supplied field
+            # contradicts the exact candidate merge.
+            if final is False or no_effect is True:
+                return {"outcome": "ambiguous", "reason": "contradictory_merge_result"}
+            if merged_sha == expected.candidate_sha:
+                return {"outcome": "accepted", "reason": "exact_expected_merge", "merged_sha": merged_sha}
             return {"outcome": "ambiguous", "reason": "external_or_unexpected_merge"}
-        return {"outcome": "ambiguous", "reason": "merge_outcome_unknown"}
+        if merged_sha is not None:
+            return {"outcome": "ambiguous", "reason": "contradictory_merge_result"}
+        if final is False and no_effect is True:
+            return {"outcome": "ambiguous", "reason": "contradictory_merge_result"}
+        if final is True and no_effect is True:
+            return {"outcome": "failed", "reason": "not_merged"}
+        if final is True or no_effect is True:
+            return {"outcome": "ambiguous", "reason": "incomplete_no_effect_proof"}
+        return {"outcome": "ambiguous", "reason": "not_merged_not_final"}
 
 
 class FixtureCIBoundary:

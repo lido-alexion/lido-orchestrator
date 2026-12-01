@@ -191,7 +191,7 @@ class ReleaseCoordinatorTests(unittest.TestCase):
             "approvals":policy["required_approvals"],"draft":False,"hold":False}
         intent=self.rc.create_fixture_merge_intent(item,owner,1,token=self.tokens[owner],snapshot=snapshot,candidate_sha=candidate)
         self.rc.observe_fixture_merge(item,owner,1,token=self.tokens[owner],intent_id=intent,
-            observation={"head_sha":payload["head_sha"],"base_sha":payload["target_sha"],"merged":True,"merged_sha":candidate})
+            observation={"head_sha":payload["head_sha"],"base_sha":payload["target_sha"],"policy_version":"fixture-v1","merged":True,"merged_sha":candidate})
 
     def test_policy_scope_is_required_complete_and_rechecked_atomically(self):
         self.engine.register_project("p", self.tmp.name)
@@ -204,6 +204,24 @@ class ReleaseCoordinatorTests(unittest.TestCase):
         self.assertEqual("held", next(i["state"] for i in self.rc.list() if i["id"] == item))
         self.assertIsNone(self.claim("owner", ["repository:org/a", "environment:prod"]))
         self.assertEqual("held", next(i["state"] for i in self.rc.list() if i["id"] == item))
+
+    def test_project_policy_review_count_defaults_to_one_and_accepts_explicit_zero(self):
+        self.engine.register_project("review-policy-project", self.tmp.name)
+        domains = ["repository:org/review-policy"]
+        self.rc.set_project_policy("review-policy-project", version="default", domains=domains, actor="fixture")
+        default = json.loads(self.db.execute(
+            "SELECT requirements FROM release_project_policies WHERE project_id='review-policy-project'").fetchone()[0])
+        self.assertEqual(1, default["required_approvals"])
+
+        self.rc.set_project_policy("review-policy-project", version="zero", domains=domains,
+                                   actor="fixture", required_approvals=0)
+        explicit_zero = json.loads(self.db.execute(
+            "SELECT requirements FROM release_project_policies WHERE project_id='review-policy-project'").fetchone()[0])
+        self.assertEqual(0, explicit_zero["required_approvals"])
+        for malformed in (True, -1):
+            with self.assertRaisesRegex(ValueError, "non-negative approval count"):
+                self.rc.set_project_policy("review-policy-project", version="invalid", domains=domains,
+                    actor="fixture", required_approvals=malformed)
 
     def test_same_clock_enqueue_uses_durable_fifo_sequence_for_priority_ties(self):
         self.rc.clock = lambda: 1234.0
@@ -358,7 +376,7 @@ class ReleaseCoordinatorTests(unittest.TestCase):
         item=self.enqueue("advisory-observation","repository:org/advisory-observation")
         owner="advisory-owner"; self.claim(owner,["repository:org/advisory-observation"])
         before=(self.db.execute("SELECT state FROM release_items WHERE id=?",(item,)).fetchone()[0],self.db.execute("SELECT COUNT(*) FROM release_locks WHERE item_id=?",(item,)).fetchone()[0])
-        expected={"item_id":item,"attempt":1,"generation":1,"project_id":"project-advisory-observation","repository":"org/advisory-observation","pr_identity":"org/advisory-observation#"+str(sum(ord(c) for c in "advisory-observation")+1),"head_sha":"b"*40,"base_sha":"a"*40,"candidate_sha":"c"*40,"policy_version":"fixture-v1","run_id":"run-1","required_checks":["ci"],"required_approvals":1}
+        expected={"item_id":item,"attempt":1,"generation":1,"project_id":"project-advisory-observation","repository":"org/advisory-observation","pr_identity":"org/advisory-observation#"+str(sum(ord(c) for c in "advisory-observation")+1),"head_sha":"b"*40,"base_sha":"a"*40,"candidate_sha":"c"*40,"policy_version":"fixture-v1","run_id":"run-1","run_attempt":1,"run_event":"push","run_target_sha":"c"*40,"required_checks":["ci"],"required_approvals":1}
         snapshot={**expected,"pagination_complete":True,"checks":{"ci":"success"},"required_checks":["ci"],"reviews":{"approvals":1},"required_approvals":1,"status":"success","final":True,"draft":False,"hold":False,"merged":True,"merged_sha":"f"*40}
         result=FixtureObservationTransport().observe(expected,snapshot)
         self.assertEqual("external_merge_observed",result["classification"])
@@ -578,7 +596,7 @@ class ReleaseCoordinatorTests(unittest.TestCase):
         payload=json.loads(self.db.execute("SELECT payload FROM release_items WHERE id=?",(item,)).fetchone()[0])
         snapshot={"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","pr_identity":payload["pr_identity"],"checks":{"ci":"success"},"approvals":1,"draft":False,"hold":False}
         merge=self.rc.create_fixture_merge_intent(item,owner,1,token=self.tokens[owner],snapshot=snapshot,candidate_sha="c"*40)
-        self.rc.observe_fixture_merge(item,owner,1,token=self.tokens[owner],intent_id=merge,observation={"head_sha":"b"*40,"base_sha":"a"*40,"merged":True,"merged_sha":"c"*40})
+        self.rc.observe_fixture_merge(item,owner,1,token=self.tokens[owner],intent_id=merge,observation={"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","merged":True,"merged_sha":"c"*40})
         self.rc.register_event_source("cli-poll-source",payload["project_id"],"cli-poll-secret",actor="fixture-operator")
         now=self.rc.clock()
         self.db.execute("UPDATE release_items SET intent_at=?,heartbeat=? WHERE id=?",(now-301,now,item))
@@ -709,8 +727,21 @@ class ReleaseCoordinatorTests(unittest.TestCase):
         self.assertEqual("required_checks_missing_or_failed", FixtureGitHubAdapter.readiness({**snapshot,"checks":{"unit":"success"}},exp)["reason"])
         request = FixtureGitHubAdapter.merge_request(snapshot,exp)
         self.assertEqual("b"*40, request["expected_head_sha"])
-        self.assertEqual("accepted", FixtureGitHubAdapter.observe_merge({"head_sha":"b"*40,"base_sha":"a"*40,"merged":True,"merged_sha":"c"*40},exp)["outcome"])
-        self.assertEqual("ambiguous", FixtureGitHubAdapter.observe_merge({"head_sha":"d"*40,"base_sha":"a"*40,"merged":True,"merged_sha":"c"*40},exp)["outcome"])
+        self.assertEqual("accepted", FixtureGitHubAdapter.observe_merge({"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","merged":True,"merged_sha":"c"*40},exp)["outcome"])
+        self.assertEqual("ambiguous", FixtureGitHubAdapter.observe_merge({"head_sha":"d"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","merged":True,"merged_sha":"c"*40},exp)["outcome"])
+        for changed in (
+            {"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"other"},
+            {"head_sha":"b"*40,"base_sha":"a"*40},
+            {"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","competing_actor":True},
+        ):
+            self.assertEqual("ambiguous", FixtureGitHubAdapter.observe_merge({**changed,"merged":True,"merged_sha":"c"*40},exp)["outcome"])
+        for malformed_actor in ("true", None, 1, [], {}):
+            result = FixtureGitHubAdapter.observe_merge({"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1",
+                "competing_actor":malformed_actor,"merged":True,"merged_sha":"c"*40},exp)
+            self.assertEqual("ambiguous",result["outcome"])
+            self.assertEqual("malformed_competing_actor",result["reason"])
+        self.assertEqual("accepted",FixtureGitHubAdapter.observe_merge({"head_sha":"b"*40,"base_sha":"a"*40,
+            "policy_version":"fixture-v1","competing_actor":False,"merged":True,"merged_sha":"c"*40},exp)["outcome"])
         self.assertEqual("ambiguous", FixtureCIBoundary.observe({"head_sha":"b"*40,"status":"failure"},exp)["outcome"])
         self.assertEqual("ambiguous", FixtureCIBoundary.observe({"head_sha":"b"*40,"status":"running"},exp)["outcome"])
         self.assertEqual("failed", FixtureCIBoundary.observe({"head_sha":"b"*40,"status":"failure","final":True},exp)["outcome"])
@@ -731,13 +762,13 @@ class ReleaseCoordinatorTests(unittest.TestCase):
         iid = self.rc.create_fixture_merge_intent(item,"provider-owner",1,token=self.tokens["provider-owner"],snapshot=snapshot,candidate_sha="c"*40,required_checks=("unit","release"),required_approvals=2)
         request = json.loads(self.db.execute("SELECT exact_request FROM release_external_intents WHERE id=?",(iid,)).fetchone()[0])
         self.assertEqual(("b"*40,"a"*40,"c"*40),(request["expected_head_sha"],request["base_sha"],request["candidate_sha"]))
-        observed = self.rc.observe_fixture_merge(item,"provider-owner",1,token=self.tokens["provider-owner"],intent_id=iid,observation={"head_sha":"b"*40,"base_sha":"a"*40,"merged":True,"merged_sha":"c"*40})
+        observed = self.rc.observe_fixture_merge(item,"provider-owner",1,token=self.tokens["provider-owner"],intent_id=iid,observation={"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","merged":True,"merged_sha":"c"*40})
         self.assertEqual("accepted",observed["outcome"])
         self.assertEqual(1,self.db.execute("SELECT COUNT(*) FROM release_operation_outcomes WHERE intent_id=?",(iid,)).fetchone()[0])
 
     def test_fixture_merge_drift_and_external_merge_require_review_and_never_replay(self):
-        for key, observation in (("head-drift",{"head_sha":"d"*40,"base_sha":"a"*40,"merged":True,"merged_sha":"c"*40}),
-                                 ("external-merge",{"head_sha":"b"*40,"base_sha":"a"*40,"merged":True,"merged_sha":"e"*40})):
+        for key, observation in (("head-drift",{"head_sha":"d"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","merged":True,"merged_sha":"c"*40}),
+                                 ("external-merge",{"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","merged":True,"merged_sha":"e"*40})):
             item = self.enqueue(key,"repository:org/"+key); owner="provider-"+key
             self.claim(owner,["repository:org/"+key])
             snapshot={"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","pr_identity":json.loads(self.db.execute("SELECT payload FROM release_items WHERE id=?",(item,)).fetchone()[0])["pr_identity"],"checks":{"ci":"success"},"approvals":1,"draft":False,"hold":False}
@@ -762,7 +793,7 @@ class ReleaseCoordinatorTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"exact admitted PR identity"):
             self.rc.create_fixture_merge_intent(item,"ci-prod-owner",1,token=self.tokens["ci-prod-owner"],snapshot={**snapshot,"pr_identity":"org/other#99"},candidate_sha="c"*40)
         merge_id=self.rc.create_fixture_merge_intent(item,"ci-prod-owner",1,token=self.tokens["ci-prod-owner"],snapshot=snapshot,candidate_sha="c"*40,required_checks=("unit",))
-        merge=self.rc.observe_fixture_merge(item,"ci-prod-owner",1,token=self.tokens["ci-prod-owner"],intent_id=merge_id,observation={"head_sha":"b"*40,"base_sha":"a"*40,"merged":True,"merged_sha":"c"*40})
+        merge=self.rc.observe_fixture_merge(item,"ci-prod-owner",1,token=self.tokens["ci-prod-owner"],intent_id=merge_id,observation={"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","merged":True,"merged_sha":"c"*40})
         self.assertEqual("accepted",merge["outcome"])
         ci=self.rc.record_fixture_ci_observation(item,"ci-prod-owner",1,token=self.tokens["ci-prod-owner"],run={"head_sha":"c"*40,"status":"success","final":True},candidate_sha="c"*40)
         self.assertEqual("accepted",ci["outcome"])
@@ -780,7 +811,7 @@ class ReleaseCoordinatorTests(unittest.TestCase):
         self.claim("failed-prod-owner",["repository:org/missing-production-evidence"])
         snap={"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","pr_identity":json.loads(self.db.execute("SELECT payload FROM release_items WHERE id=?",(failed,)).fetchone()[0])["pr_identity"],"checks":{"unit":"success"},"approvals":1,"draft":False,"hold":False}
         mid=self.rc.create_fixture_merge_intent(failed,"failed-prod-owner",1,token=self.tokens["failed-prod-owner"],snapshot=snap,candidate_sha="d"*40)
-        self.rc.observe_fixture_merge(failed,"failed-prod-owner",1,token=self.tokens["failed-prod-owner"],intent_id=mid,observation={"head_sha":"b"*40,"base_sha":"a"*40,"merged":True,"merged_sha":"d"*40})
+        self.rc.observe_fixture_merge(failed,"failed-prod-owner",1,token=self.tokens["failed-prod-owner"],intent_id=mid,observation={"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","merged":True,"merged_sha":"d"*40})
         self.rc.record_fixture_ci_observation(failed,"failed-prod-owner",1,token=self.tokens["failed-prod-owner"],run={"head_sha":"d"*40,"status":"success","final":True},candidate_sha="d"*40)
         result=self.rc.record_fixture_production_acceptance(failed,"failed-prod-owner",1,token=self.tokens["failed-prod-owner"],
             deployment={"release_sha":"d"*40,"status":"succeeded"},evidence={"release_sha":"d"*40,"smoke":True},candidate_sha="d"*40)
@@ -798,7 +829,7 @@ class ReleaseCoordinatorTests(unittest.TestCase):
                 policy_version="fixture-v1",body={"outcome":"accepted","merged_sha":"c"*40},intent_id=merge_id,
                 owner=owner,generation=1,token=self.tokens[owner])
         self.rc.observe_fixture_merge(item,owner,1,token=self.tokens[owner],intent_id=merge_id,
-            observation={"head_sha":"b"*40,"base_sha":"a"*40,"merged":True,"merged_sha":"c"*40})
+            observation={"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","merged":True,"merged_sha":"c"*40})
         self.rc.record_fixture_ci_observation(item,owner,1,token=self.tokens[owner],run={"head_sha":"c"*40,"status":"success","final":True},candidate_sha="c"*40)
         with self.assertRaisesRegex(ValueError,"accepted CI evidence"):
             self.rc.record_fixture_production_acceptance(item,owner,1,token=self.tokens[owner],
@@ -815,6 +846,193 @@ class ReleaseCoordinatorTests(unittest.TestCase):
             reopened.close()
             if "engine" in locals(): engine.db.close()
 
+    def test_fixture_merge_atomic_race_invalidates_intent_and_retains_locks(self):
+        races = (
+            ("head", {"head_sha":"d"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","merged":True,"merged_sha":"c"*40}),
+            ("base", {"head_sha":"b"*40,"base_sha":"e"*40,"policy_version":"fixture-v1","merged":True,"merged_sha":"c"*40}),
+            ("policy", {"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"changed","merged":True,"merged_sha":"c"*40}),
+            ("missing-policy", {"head_sha":"b"*40,"base_sha":"a"*40,"merged":True,"merged_sha":"c"*40}),
+            ("competing-actor", {"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","competing_actor":True,"merged":True,"merged_sha":"c"*40}),
+            ("string-actor", {"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","competing_actor":"true","merged":True,"merged_sha":"c"*40}),
+            ("null-actor", {"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","competing_actor":None,"merged":True,"merged_sha":"c"*40}),
+            ("numeric-actor", {"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","competing_actor":0,"merged":True,"merged_sha":"c"*40}),
+        )
+        for key, observation in races:
+            item=self.enqueue("merge-race-"+key,"repository:org/merge-race-"+key)
+            owner="merge-race-owner-"+key; self.claim(owner,["repository:org/merge-race-"+key])
+            payload=json.loads(self.db.execute("SELECT payload FROM release_items WHERE id=?",(item,)).fetchone()[0])
+            snapshot={"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","pr_identity":payload["pr_identity"],"checks":{"ci":"success"},"approvals":1,"draft":False,"hold":False}
+            intent=self.rc.create_fixture_merge_intent(item,owner,1,token=self.tokens[owner],snapshot=snapshot,candidate_sha="c"*40)
+            result=self.rc.observe_fixture_merge(item,owner,1,token=self.tokens[owner],intent_id=intent,observation=observation)
+            self.assertEqual("ambiguous",result["outcome"],key)
+            self.assertEqual("needs_review",result["item_state"],key)
+            self.assertEqual(1,self.db.execute("SELECT COUNT(*) FROM release_locks WHERE item_id=?",(item,)).fetchone()[0],key)
+            self.assertNotEqual("accepted",self.db.execute("SELECT outcome FROM release_operation_outcomes WHERE intent_id=?",(intent,)).fetchone()[0],key)
+
+    def test_fixture_merge_pending_path_authenticates_and_review_cannot_be_overridden(self):
+        item=self.enqueue("merge-auth-review","repository:org/merge-auth-review")
+        owner="merge-auth-review-owner"; self.claim(owner,["repository:org/merge-auth-review"])
+        payload=json.loads(self.db.execute("SELECT payload FROM release_items WHERE id=?",(item,)).fetchone()[0])
+        snap={"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","pr_identity":payload["pr_identity"],"checks":{"ci":"success"},"approvals":1,"draft":False,"hold":False}
+        intent=self.rc.create_fixture_merge_intent(item,owner,1,token=self.tokens[owner],snapshot=snap,candidate_sha="c"*40)
+        pending={"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","merged":False}
+        with self.assertRaisesRegex(ValueError,"authenticated supervisor"):
+            self.rc.observe_fixture_merge(item,owner,1,token="wrong-token",intent_id=intent,observation=pending)
+        self.assertEqual("intent",self.db.execute("SELECT state FROM release_items WHERE id=?",(item,)).fetchone()[0])
+        # Model a pre-fix/recovered state where a state transition survived but
+        # the corresponding observation outcome did not.
+        self.rc._transition(item,"needs_review",reason="simulated interrupted legacy observation")
+        result=self.rc.observe_fixture_merge(item,owner,1,token=self.tokens[owner],intent_id=intent,
+            observation={"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","merged":True,"merged_sha":"c"*40})
+        self.assertEqual("ambiguous",result["outcome"])
+        self.assertEqual("needs_review",result["item_state"])
+        self.assertEqual("ambiguous",self.db.execute("SELECT outcome FROM release_operation_outcomes WHERE intent_id=?",(intent,)).fetchone()[0])
+        self.assertEqual(1,self.db.execute("SELECT COUNT(*) FROM release_locks WHERE item_id=?",(item,)).fetchone()[0])
+
+    def test_fixture_merge_observation_transaction_rolls_back_at_interruption_points(self):
+        for stage in ("evidence","outcome","review-audit"):
+            item=self.enqueue("merge-crash-"+stage,"repository:org/merge-crash-"+stage)
+            owner="merge-crash-owner-"+stage; self.claim(owner,["repository:org/merge-crash-"+stage])
+            payload=json.loads(self.db.execute("SELECT payload FROM release_items WHERE id=?",(item,)).fetchone()[0])
+            snap={"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","pr_identity":payload["pr_identity"],"checks":{"ci":"success"},"approvals":1,"draft":False,"hold":False}
+            intent=self.rc.create_fixture_merge_intent(item,owner,1,token=self.tokens[owner],snapshot=snap,candidate_sha="c"*40)
+            if stage=="evidence":
+                self.db.execute("CREATE TEMP TRIGGER fail_merge_evidence BEFORE INSERT ON release_evidence WHEN NEW.intent_id='"+intent+"' BEGIN SELECT RAISE(ABORT,'injected interruption'); END")
+            elif stage=="outcome":
+                self.db.execute("CREATE TEMP TRIGGER fail_merge_outcome BEFORE INSERT ON release_operation_outcomes WHEN NEW.intent_id='"+intent+"' BEGIN SELECT RAISE(ABORT,'injected interruption'); END")
+            else:
+                self.db.execute("CREATE TEMP TRIGGER fail_merge_review AFTER INSERT ON release_audit WHEN NEW.item_id='"+item+"' AND NEW.action='state_needs_review' BEGIN SELECT RAISE(ABORT,'injected interruption'); END")
+            observation={"head_sha":"d"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","merged":True,"merged_sha":"c"*40}
+            with self.assertRaisesRegex(sqlite3.IntegrityError,"injected interruption"):
+                self.rc.observe_fixture_merge(item,owner,1,token=self.tokens[owner],intent_id=intent,observation=observation)
+            self.db.execute("DROP TRIGGER IF EXISTS fail_merge_evidence")
+            self.db.execute("DROP TRIGGER IF EXISTS fail_merge_outcome")
+            self.db.execute("DROP TRIGGER IF EXISTS fail_merge_review")
+            self.assertEqual("intent",self.db.execute("SELECT state FROM release_items WHERE id=?",(item,)).fetchone()[0])
+            self.assertEqual(0,self.db.execute("SELECT COUNT(*) FROM release_operation_outcomes WHERE intent_id=?",(intent,)).fetchone()[0])
+            self.assertEqual(0,self.db.execute("SELECT COUNT(*) FROM release_evidence WHERE intent_id=?",(intent,)).fetchone()[0])
+            result=self.rc.observe_fixture_merge(item,owner,1,token=self.tokens[owner],intent_id=intent,observation=observation)
+            self.assertEqual("ambiguous",result["outcome"])
+            self.assertEqual("needs_review",result["item_state"])
+            self.assertEqual("ambiguous",self.db.execute("SELECT outcome FROM release_operation_outcomes WHERE intent_id=?",(intent,)).fetchone()[0])
+
+    def test_fixture_merge_concurrent_competing_observations_commit_one_immutable_result(self):
+        item=self.enqueue("merge-observation-race","repository:org/merge-observation-race")
+        owner="merge-observation-race-owner"; self.claim(owner,["repository:org/merge-observation-race"])
+        payload=json.loads(self.db.execute("SELECT payload FROM release_items WHERE id=?",(item,)).fetchone()[0])
+        snap={"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","pr_identity":payload["pr_identity"],"checks":{"ci":"success"},"approvals":1,"draft":False,"hold":False}
+        intent=self.rc.create_fixture_merge_intent(item,owner,1,token=self.tokens[owner],snapshot=snap,candidate_sha="c"*40)
+        observations=(
+            {"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","merged":True,"merged_sha":"c"*40},
+            {"head_sha":"d"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","merged":True,"merged_sha":"c"*40},
+        )
+        barrier=threading.Barrier(2); results=[]; escaped=[]
+        def observe(value):
+            barrier.wait()
+            try:
+                results.append(self.rc.observe_fixture_merge(item,owner,1,token=self.tokens[owner],intent_id=intent,observation=value))
+            except BaseException as exc:
+                results.append(exc)
+                if not isinstance(exc, ValueError): escaped.append(exc)
+        threads=[threading.Thread(target=observe,args=(value,)) for value in observations]
+        for thread in threads: thread.start()
+        for thread in threads: thread.join(5)
+        self.assertTrue(all(not thread.is_alive() for thread in threads))
+        self.assertEqual(1,sum(isinstance(result,dict) for result in results))
+        self.assertEqual(1,sum(isinstance(result,ValueError) for result in results))
+        self.assertEqual([],escaped,"unexpected thread failures must be collected and fail the test")
+        self.assertEqual(1,self.db.execute("SELECT COUNT(*) FROM release_operation_outcomes WHERE intent_id=?",(intent,)).fetchone()[0])
+        stored=self.db.execute("SELECT outcome FROM release_operation_outcomes WHERE intent_id=?",(intent,)).fetchone()[0]
+        self.assertIn(stored,{"accepted","ambiguous"})
+        if stored=="ambiguous":
+            self.assertEqual(1,self.db.execute("SELECT COUNT(*) FROM release_locks WHERE item_id=?",(item,)).fetchone()[0])
+
+    def test_fixture_merge_independent_connection_races_repeat_and_propagate_failures(self):
+        # Independent SQLite connections exercise the actual database writer
+        # contention path, rather than only the per-connection serialization.
+        other_db=sqlite3.connect(self.path,isolation_level=None,check_same_thread=False,timeout=10)
+        other=ReleaseCoordinator(other_db,enabled=True,aging_seconds=10,supervisor_engine=self.engine)
+        try:
+            for index in range(5):
+                item=self.enqueue(f"merge-independent-race-{index}",f"repository:org/merge-independent-race-{index}")
+                owner=f"merge-independent-owner-{index}"; self.claim(owner,[f"repository:org/merge-independent-race-{index}"])
+                payload=json.loads(self.db.execute("SELECT payload FROM release_items WHERE id=?",(item,)).fetchone()[0])
+                snap={"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","pr_identity":payload["pr_identity"],"checks":{"ci":"success"},"approvals":1,"draft":False,"hold":False}
+                intent=self.rc.create_fixture_merge_intent(item,owner,1,token=self.tokens[owner],snapshot=snap,candidate_sha="c"*40)
+                values=({"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","merged":True,"merged_sha":"c"*40},
+                        {"head_sha":"d"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","merged":True,"merged_sha":"c"*40})
+                barrier=threading.Barrier(2); results=[]; errors=[]
+                def invoke(coordinator,value):
+                    try:
+                        barrier.wait()
+                        results.append(coordinator.observe_fixture_merge(item,owner,1,token=self.tokens[owner],intent_id=intent,observation=value))
+                    except BaseException as exc:
+                        errors.append(exc)
+                threads=[threading.Thread(target=invoke,args=(self.rc,values[0])),threading.Thread(target=invoke,args=(other,values[1]))]
+                for thread in threads: thread.start()
+                for thread in threads: thread.join(10)
+                self.assertTrue(all(not thread.is_alive() for thread in threads),f"race {index} timed out")
+                self.assertEqual(1,len(results),f"race {index}: {results!r} {errors!r}")
+                self.assertEqual(1,len(errors),f"race {index}: {results!r} {errors!r}")
+                self.assertIsInstance(errors[0],ValueError,f"race {index}: {errors[0]!r}")
+                self.assertEqual(1,self.db.execute("SELECT COUNT(*) FROM release_operation_outcomes WHERE intent_id=?",(intent,)).fetchone()[0])
+
+            # A SQL failure inside a threaded transaction must reach the test
+            # thread and roll back the evidence/outcome as a unit.
+            item=self.enqueue("merge-thread-failure","repository:org/merge-thread-failure")
+            owner="merge-thread-failure-owner"; self.claim(owner,["repository:org/merge-thread-failure"])
+            payload=json.loads(self.db.execute("SELECT payload FROM release_items WHERE id=?",(item,)).fetchone()[0])
+            snap={"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","pr_identity":payload["pr_identity"],"checks":{"ci":"success"},"approvals":1,"draft":False,"hold":False}
+            intent=self.rc.create_fixture_merge_intent(item,owner,1,token=self.tokens[owner],snapshot=snap,candidate_sha="c"*40)
+            self.db.execute("CREATE TEMP TRIGGER fail_threaded_merge BEFORE INSERT ON release_evidence WHEN NEW.intent_id='"+intent+"' BEGIN SELECT RAISE(ABORT,'threaded injected failure'); END")
+            observation={"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","merged":True,"merged_sha":"c"*40}
+            errors=[]
+            thread=threading.Thread(target=lambda: self._capture_thread_error(errors,lambda: self.rc.observe_fixture_merge(item,owner,1,token=self.tokens[owner],intent_id=intent,observation=observation)))
+            thread.start(); thread.join(10)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(1,len(errors)); self.assertIsInstance(errors[0],sqlite3.IntegrityError)
+            self.db.execute("DROP TRIGGER fail_threaded_merge")
+            self.assertEqual(0,self.db.execute("SELECT COUNT(*) FROM release_operation_outcomes WHERE intent_id=?",(intent,)).fetchone()[0])
+            self.assertEqual(0,self.db.execute("SELECT COUNT(*) FROM release_evidence WHERE intent_id=?",(intent,)).fetchone()[0])
+        finally:
+            other_db.close()
+
+    @staticmethod
+    def _capture_thread_error(errors, operation):
+        try: operation()
+        except BaseException as exc: errors.append(exc)
+
+    def test_fixture_merge_contradictory_and_malformed_terminal_fields_fail_closed(self):
+        valid = {"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1",
+                 "merged":True,"merged_sha":"c"*40}
+        cases = (
+            ("no-effect-on-merge", {**valid,"no_effect":True}),
+            ("nonfinal-merge", {**valid,"final":False}),
+            ("malformed-final", {**valid,"final":1}),
+            ("malformed-no-effect", {**valid,"no_effect":"false"}),
+            ("malformed-merged", {**valid,"merged":1}),
+            ("malformed-sha", {**valid,"merged_sha":True}),
+            ("null-sha", {**valid,"merged_sha":None}),
+            ("unknown-field", {**valid,"authorization":True}),
+            ("false-with-sha", {**valid,"merged":False,"final":True,"no_effect":True}),
+            ("false-no-final-proof", {k:v for k,v in valid.items() if k != "merged_sha"} | {"merged":False,"final":True}),
+        )
+        for key, observation in cases:
+            item=self.enqueue("merge-malformed-"+key,"repository:org/merge-malformed-"+key)
+            owner="merge-malformed-owner-"+key; self.claim(owner,["repository:org/merge-malformed-"+key])
+            payload=json.loads(self.db.execute("SELECT payload FROM release_items WHERE id=?",(item,)).fetchone()[0])
+            snapshot={"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","pr_identity":payload["pr_identity"],"checks":{"ci":"success"},"approvals":1,"draft":False,"hold":False}
+            intent=self.rc.create_fixture_merge_intent(item,owner,1,token=self.tokens[owner],snapshot=snapshot,candidate_sha="c"*40)
+            result=self.rc.observe_fixture_merge(item,owner,1,token=self.tokens[owner],intent_id=intent,observation=observation)
+            self.assertEqual("ambiguous",result["outcome"],key)
+            self.assertEqual("needs_review",result["item_state"],key)
+            self.assertEqual(1,self.db.execute("SELECT COUNT(*) FROM release_locks WHERE item_id=?",(item,)).fetchone()[0],key)
+            self.assertEqual(0,self.db.execute("SELECT COUNT(*) FROM release_synthetic_effects WHERE item_id=?",(item,)).fetchone()[0],key)
+            self.assertEqual("ambiguous",self.db.execute("SELECT outcome FROM release_operation_outcomes WHERE intent_id=?",(intent,)).fetchone()[0],key)
+            self.assertTrue(self.db.execute("SELECT 1 FROM release_audit WHERE item_id=? AND action='state_needs_review'",(item,)).fetchone(),key)
+            with self.assertRaisesRegex(ValueError,"immutable observed outcome"):
+                self.rc.observe_fixture_merge(item,owner,1,token=self.tokens[owner],intent_id=intent,observation=observation)
+
     def test_failed_fixture_ci_is_known_terminal_failure_with_exact_candidate(self):
         item=self.enqueue("failed-ci","repository:org/failed-ci",_required_checks=("unit",))
         owner="failed-ci-owner"; self.claim(owner,["repository:org/failed-ci"])
@@ -822,7 +1040,7 @@ class ReleaseCoordinatorTests(unittest.TestCase):
         snapshot={"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","pr_identity":payload["pr_identity"],"checks":{"unit":"success"},"approvals":1,"draft":False,"hold":False}
         merge_id=self.rc.create_fixture_merge_intent(item,owner,1,token=self.tokens[owner],snapshot=snapshot,candidate_sha="e"*40)
         self.rc.observe_fixture_merge(item,owner,1,token=self.tokens[owner],intent_id=merge_id,
-            observation={"head_sha":"b"*40,"base_sha":"a"*40,"merged":True,"merged_sha":"e"*40})
+            observation={"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","merged":True,"merged_sha":"e"*40})
         failed=self.rc.record_fixture_ci_observation(item,owner,1,token=self.tokens[owner],
             run={"head_sha":"e"*40,"status":"failure","final":True},candidate_sha="e"*40)
         self.assertEqual("failed",failed["outcome"])
@@ -844,7 +1062,7 @@ class ReleaseCoordinatorTests(unittest.TestCase):
             self.rc.record_fixture_ci_observation(item,"strict-owner",1,token=self.tokens["strict-owner"],run={"head_sha":"c"*40,"status":"success","final":True},candidate_sha="c"*40)
         with self.assertRaisesRegex(ValueError,"requires accepted CI"):
             self.rc.record_fixture_production_acceptance(item,"strict-owner",1,token=self.tokens["strict-owner"],deployment={"release_sha":"c"*40,"status":"succeeded"},evidence={"release_sha":"c"*40,"smoke":True},candidate_sha="c"*40)
-        self.rc.observe_fixture_merge(item,"strict-owner",1,token=self.tokens["strict-owner"],intent_id=merge_id,observation={"head_sha":"b"*40,"base_sha":"a"*40,"merged":True,"merged_sha":"c"*40})
+        self.rc.observe_fixture_merge(item,"strict-owner",1,token=self.tokens["strict-owner"],intent_id=merge_id,observation={"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","merged":True,"merged_sha":"c"*40})
         ci=self.rc.record_fixture_ci_observation(item,"strict-owner",1,token=self.tokens["strict-owner"],run={"head_sha":"c"*40,"status":"success","final":True},candidate_sha="c"*40)
         with self.assertRaisesRegex(ValueError,"fixed by the captured project policy"):
             self.rc.record_fixture_production_acceptance(item,"strict-owner",1,token=self.tokens["strict-owner"],deployment={"release_sha":"c"*40,"status":"succeeded"},evidence={"release_sha":"c"*40,"smoke":True},candidate_sha="c"*40,required_acceptance=())
@@ -896,7 +1114,7 @@ class ReleaseCoordinatorTests(unittest.TestCase):
         payload=json.loads(self.db.execute("SELECT payload FROM release_items WHERE id=?",(item,)).fetchone()[0])
         snap={"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","pr_identity":payload["pr_identity"],"checks":{"unit":"success"},"approvals":1,"draft":False,"hold":False}
         merge=self.rc.create_fixture_merge_intent(item,owner,1,token=self.tokens[owner],snapshot=snap,candidate_sha="e"*40)
-        self.rc.observe_fixture_merge(item,owner,1,token=self.tokens[owner],intent_id=merge,observation={"head_sha":"b"*40,"base_sha":"a"*40,"merged":True,"merged_sha":"e"*40})
+        self.rc.observe_fixture_merge(item,owner,1,token=self.tokens[owner],intent_id=merge,observation={"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","merged":True,"merged_sha":"e"*40})
         secret="malformed-event-secret"; project=payload["project_id"]
         self.rc.register_event_source("malformed-source",project,secret,actor="fixture-operator")
         malformed={"source_id":"malformed-source","event_id":"bad-1","item_id":item,"attempt":1,"generation":1,"project_id":project,
@@ -917,7 +1135,7 @@ class ReleaseCoordinatorTests(unittest.TestCase):
         payload=json.loads(self.db.execute("SELECT payload FROM release_items WHERE id=?",(item,)).fetchone()[0])
         snap={"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","pr_identity":payload["pr_identity"],"checks":{"ci":"success"},"approvals":1,"draft":False,"hold":False}
         merge=self.rc.create_fixture_merge_intent(item,owner,1,token=self.tokens[owner],snapshot=snap,candidate_sha="d"*40)
-        self.rc.observe_fixture_merge(item,owner,1,token=self.tokens[owner],intent_id=merge,observation={"head_sha":"b"*40,"base_sha":"a"*40,"merged":True,"merged_sha":"d"*40})
+        self.rc.observe_fixture_merge(item,owner,1,token=self.tokens[owner],intent_id=merge,observation={"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","merged":True,"merged_sha":"d"*40})
         self.rc.record_fixture_ci_observation(item,owner,1,token=self.tokens[owner],run={"head_sha":"d"*40,"status":"success","final":True},candidate_sha="d"*40)
         secret="event-manual-secret"; project=payload["project_id"]
         self.rc.register_event_source("event-manual-source",project,secret,actor="fixture-operator")
@@ -1056,7 +1274,7 @@ class ReleaseCoordinatorTests(unittest.TestCase):
         payload=json.loads(self.db.execute("SELECT payload FROM release_items WHERE id=?",(item,)).fetchone()[0])
         snapshot={"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","pr_identity":payload["pr_identity"],"checks":{"ci":"success"},"approvals":1,"draft":False,"hold":False}
         merge=self.rc.create_fixture_merge_intent(item,owner,1,token=self.tokens[owner],snapshot=snapshot,candidate_sha="f"*40)
-        self.rc.observe_fixture_merge(item,owner,1,token=self.tokens[owner],intent_id=merge,observation={"head_sha":"b"*40,"base_sha":"a"*40,"merged":True,"merged_sha":"f"*40})
+        self.rc.observe_fixture_merge(item,owner,1,token=self.tokens[owner],intent_id=merge,observation={"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","merged":True,"merged_sha":"f"*40})
         self.rc.register_event_source("poll-driver-source",payload["project_id"],"poll-driver-secret",actor="fixture-operator")
         started=self.db.execute("SELECT intent_at FROM release_items WHERE id=?",(item,)).fetchone()[0]
         self.rc.clock=lambda:started+301
@@ -1109,7 +1327,7 @@ class ReleaseCoordinatorTests(unittest.TestCase):
         payload=json.loads(self.db.execute("SELECT payload FROM release_items WHERE id=?",(item,)).fetchone()[0])
         snapshot={"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","pr_identity":payload["pr_identity"],"checks":{"unit":"success"},"approvals":1,"draft":False,"hold":False}
         merge_id=self.rc.create_fixture_merge_intent(item,owner,1,token=self.tokens[owner],snapshot=snapshot,candidate_sha="e"*40)
-        self.rc.observe_fixture_merge(item,owner,1,token=self.tokens[owner],intent_id=merge_id,observation={"head_sha":"b"*40,"base_sha":"a"*40,"merged":True,"merged_sha":"e"*40})
+        self.rc.observe_fixture_merge(item,owner,1,token=self.tokens[owner],intent_id=merge_id,observation={"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","merged":True,"merged_sha":"e"*40})
         secret="pending-ci-event-secret"; project=payload["project_id"]
         self.rc.register_event_source("pending-ci-source",project,secret,actor="fixture-operator")
         def event(seq,status):
@@ -1157,11 +1375,11 @@ class ReleaseCoordinatorTests(unittest.TestCase):
         payload=json.loads(self.db.execute("SELECT payload FROM release_items WHERE id=?",(item,)).fetchone()[0])
         snapshot={"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","pr_identity":payload["pr_identity"],"checks":{"ci":"success"},"approvals":1,"draft":False,"hold":False}
         merge_id=self.rc.create_fixture_merge_intent(item,owner,1,token=self.tokens[owner],snapshot=snapshot,candidate_sha="f"*40)
-        pending=self.rc.observe_fixture_merge(item,owner,1,token=self.tokens[owner],intent_id=merge_id,observation={"head_sha":"b"*40,"base_sha":"a"*40,"merged":False})
+        pending=self.rc.observe_fixture_merge(item,owner,1,token=self.tokens[owner],intent_id=merge_id,observation={"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","merged":False})
         self.assertEqual("ambiguous",pending["outcome"])
         self.assertEqual("intent",pending["item_state"])
         self.assertEqual(1,self.db.execute("SELECT COUNT(*) FROM release_locks WHERE item_id=?",(item,)).fetchone()[0])
-        terminal=self.rc.observe_fixture_merge(item,owner,1,token=self.tokens[owner],intent_id=merge_id,observation={"head_sha":"b"*40,"base_sha":"a"*40,"merged":False,"final":True,"no_effect":True})
+        terminal=self.rc.observe_fixture_merge(item,owner,1,token=self.tokens[owner],intent_id=merge_id,observation={"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","merged":False,"final":True,"no_effect":True})
         self.assertEqual("failed",terminal["outcome"])
         self.assertEqual("failed",terminal["item_state"])
         self.assertEqual(0,self.db.execute("SELECT COUNT(*) FROM release_locks WHERE item_id=?",(item,)).fetchone()[0])
@@ -1172,7 +1390,7 @@ class ReleaseCoordinatorTests(unittest.TestCase):
         payload=json.loads(self.db.execute("SELECT payload FROM release_items WHERE id=?",(item,)).fetchone()[0])
         snap={"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","pr_identity":payload["pr_identity"],"checks":{"unit":"success"},"approvals":1,"draft":False,"hold":False}
         merge=self.rc.create_fixture_merge_intent(item,owner,1,token=self.tokens[owner],snapshot=snap,candidate_sha="f"*40)
-        self.rc.observe_fixture_merge(item,owner,1,token=self.tokens[owner],intent_id=merge,observation={"head_sha":"b"*40,"base_sha":"a"*40,"merged":True,"merged_sha":"f"*40})
+        self.rc.observe_fixture_merge(item,owner,1,token=self.tokens[owner],intent_id=merge,observation={"head_sha":"b"*40,"base_sha":"a"*40,"policy_version":"fixture-v1","merged":True,"merged_sha":"f"*40})
         secret="event-crash-secret"; project=payload["project_id"]
         self.rc.register_event_source("event-crash-source",project,secret,actor="fixture-operator")
         env={"source_id":"event-crash-source","event_id":"event-crash-1","item_id":item,"attempt":1,"generation":1,"project_id":project,"policy_version":"fixture-v1",

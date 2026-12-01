@@ -10,7 +10,7 @@ import base64
 import threading
 from lido_orchestrator import cli
 
-from lido_orchestrator.provider_observation import GitHubReadOnlyObservationAdapter
+from lido_orchestrator.provider_observation import FixtureObservationTransport, GitHubReadOnlyObservationAdapter, ObservationFailure, _check_result, _review_state
 from lido_orchestrator.release_coordinator import ReleaseCoordinator
 
 
@@ -28,18 +28,22 @@ class GitHubObservationAdversarialTests(unittest.TestCase):
             "repository":"acme/widget", "pr_number":17, "pr_identity":"acme/widget#17", "head_sha":"b"*40,
             "head_ref":"feature", "base_ref":"main",
             "base_sha":"a"*40, "candidate_sha":"c"*40, "policy_version":"policy-4", "run_id":"99",
+            "run_attempt":1, "run_event":"pull_request", "run_target_sha":"b"*40,
             "run_attempt":1, "deployment_id":"77", "required_checks":["build", "unit"], "required_approvals":1, "hold":False,
-            "deployment_environment":"production", "run_event":"pull_request", "required_action_checks":["build","unit"],
+            "deployment_environment":"production", "run_event":"pull_request", "run_target_sha":"b"*40, "required_action_checks":["build","unit"],
             "required_workflows":[{"path":".github/workflows/ci.yml","checks":["build","unit"]}]}
         self.responses = {
             "/repos/acme/widget": {"full_name":"acme/widget","owner":{"login":"acme","type":"Organization"},"private":False,"visibility":"public"},
             "/repos/acme/widget/contents/.github/workflows/ci.yml?ref="+"a"*40: {"type":"file","encoding":"base64","content":base64.b64encode(b"name: CI\non:\n  pull_request:\n  merge_group:\njobs:\n  test:\n    runs-on: ubuntu-latest\n").decode()},
             "/repos/acme/widget/pulls/17": {"number":17,"head":{"sha":"b"*40,"ref":"feature"},"base":{"sha":"a"*40,"ref":"main","repo":{"full_name":"acme/widget"}},"draft":False,"merged":False,"merge_commit_sha":None},
-            "/repos/acme/widget/commits/"+"b"*40+"/check-runs?per_page=100&page=1": {"check_runs":[{"name":"build","head_sha":"b"*40,"status":"completed","conclusion":"success"}]},
-            "/repos/acme/widget/commits/"+"b"*40+"/check-runs?per_page=100&page=2": {"check_runs":[{"name":"unit","head_sha":"b"*40,"status":"completed","conclusion":"success"}]},
+            "/repos/acme/widget/commits/"+"b"*40+"/check-runs?per_page=100&page=1": {"check_runs":[{"id":10,"name":"build","head_sha":"b"*40,"status":"completed","conclusion":"success"}]},
+            "/repos/acme/widget/commits/"+"b"*40+"/check-runs?per_page=100&page=2": {"check_runs":[{"id":11,"name":"unit","head_sha":"b"*40,"status":"completed","conclusion":"success"}]},
             "/repos/acme/widget/commits/"+"b"*40+"/statuses?per_page=100&page=1": [],
             "/repos/acme/widget/pulls/17/reviews?per_page=100&page=1": [{"user":{"id":1},"state":"APPROVED","commit_id":"b"*40,"submitted_at":"2026-01-01T00:00:00Z"}],
             "/repos/acme/widget/actions/runs/99": {"id":99,"run_attempt":1,"head_sha":"b"*40,"head_branch":"feature","event":"pull_request","status":"completed","conclusion":"success","repository":{"full_name":"acme/widget"},"pull_requests":[{"number":17}]},
+            "/repos/acme/widget/actions/runs/99/attempts/1/jobs?per_page=100&page=1": {"jobs":[
+                {"id":101,"run_id":99,"head_sha":"b"*40,"name":"build","status":"completed","conclusion":"success","check_run_url":"https://api.github.com/repos/acme/widget/check-runs/10"},
+                {"id":102,"run_id":99,"head_sha":"b"*40,"name":"unit","status":"completed","conclusion":"success","check_run_url":"https://api.github.com/repos/acme/widget/check-runs/11"}]},
             "/repos/acme/widget/deployments/77": {"id":77,"sha":"c"*40,"environment":"production"},
             "/repos/acme/widget/deployments/77/statuses?per_page=100&page=1": [{"id":1,"state":"success","created_at":"2026-01-01T00:00:00Z","deployment_url":"https://api.github.com/repos/acme/widget/deployments/77","environment_url":"https://example.invalid"}],
             "/repos/acme/widget/branches/main/protection": {"required_status_checks":{"contexts":["build"]}},
@@ -48,6 +52,10 @@ class GitHubObservationAdversarialTests(unittest.TestCase):
             "/repos/acme/widget/rulesets/12?includes_parents=true": {"id":12,"name":"main-policy","target":"branch","source_type":"Repository","source":"acme/widget","enforcement":"active","conditions":{"ref_name":{"include":["refs/heads/main"]}},"rules":[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"build"}]}}]},
         }
         self.responses["/repos/acme/widget/commits/"+"b"*40+"/check-runs?per_page=100&page=1"] = Response(self.responses["/repos/acme/widget/commits/"+"b"*40+"/check-runs?per_page=100&page=1"], headers={"Link": f'<https://api.github.com/repos/acme/widget/commits/{"b"*40}/check-runs?per_page=100&page=2>; rel="next"'})
+        self.responses["/repos/acme/widget/commits/"+"c"*40+"/check-runs?per_page=100&page=1"] = {"check_runs":[
+            {"id":20,"name":"build","head_sha":"c"*40,"status":"completed","conclusion":"success"},
+            {"id":21,"name":"unit","head_sha":"c"*40,"status":"completed","conclusion":"success"}]}
+        self.responses["/repos/acme/widget/commits/"+"c"*40+"/statuses?per_page=100&page=1"] = []
 
     def observe(self, mutate=None, *, clock=None, max_pages=20, max_items=2000):
         calls = []
@@ -86,11 +94,128 @@ class GitHubObservationAdversarialTests(unittest.TestCase):
         self.assertEqual("eligible", result["merge_group_readiness"]["state"])
         self.assertFalse(result["merge_group_readiness"]["strict_freshness_relaxed"])
 
+    def test_explicit_zero_project_review_policy_is_separate_from_branch_inventory(self):
+        expected = copy.deepcopy(self.expected)
+        expected["required_approvals"] = 0
+        def no_reviews(rows):
+            rows["/repos/acme/widget/pulls/17/reviews?per_page=100&page=1"] = []
+            rows["/repos/acme/widget/branches/main/protection"] = {
+                "required_pull_request_reviews": {"required_approving_review_count": 0}}
+        self.expected = expected
+        result = self.observe(no_reviews)
+        self.assertEqual("candidate_checks_and_reviews_ready_merge_not_observed", result["classification"])
+        self.assertEqual({"approvals": 0, "required": 0},
+                         {key: result["reviews"][key] for key in ("approvals", "required")})
+        self.assertEqual(0, result["enforcement"]["branch_protection"]["settings"]
+                         ["required_pull_request_reviews"]["required_approving_review_count"])
+        self.assertFalse(result["enforcement"]["policy_compliance_inferred"])
+
+        # Zero must be explicit and an integer. A bool is not an integer policy
+        # value, and malformed evidence cannot be interpreted as zero.
+        expected["required_approvals"] = True
+        malformed = GitHubReadOnlyObservationAdapter(lambda *_args, **_kwargs: None).observe(expected)
+        self.assertEqual("malformed_identity", malformed["classification"])
+
+        fixture_expected = copy.deepcopy(self.expected)
+        fixture_expected["attempt"] = 1
+        fixture_expected["required_approvals"] = 0
+        fixture_snapshot = {key: fixture_expected[key] for key in (
+            "item_id", "attempt", "generation", "project_id", "repository", "pr_identity",
+            "head_sha", "base_sha", "candidate_sha", "policy_version", "run_id", "run_attempt", "run_event", "run_target_sha",
+            "required_checks", "required_approvals")}
+        fixture_snapshot.update({"pagination_complete": True, "checks": {"build": "success", "unit": "success"},
+                                 "reviews": {"approvals": 0, "reviewers": 0, "complete": True,
+                                             "conflicts": 0, "malformed": 0, "changes_requested": False},
+                                 "merged": False, "draft": False,
+                                 "hold": False, "status": "success", "final": True})
+        fixture_snapshot["attempt"] = True  # bool compares equal to integer 1 in Python
+        typed_mismatch = FixtureObservationTransport().observe(fixture_expected, fixture_snapshot)
+        self.assertEqual("identity_mismatch", typed_mismatch["classification"])
+        self.assertIn("attempt", typed_mismatch["mismatches"])
+
+        held = copy.deepcopy(expected)
+        held["required_approvals"] = 0
+        held["hold"] = True
+        self.expected = held
+        held_result = self.observe(no_reviews)
+        self.assertEqual("draft_or_hold", held_result["classification"])
+
+    def test_review_evidence_shape_and_skipped_checks_fail_closed(self):
+        expected = copy.deepcopy(self.expected)
+        expected["required_approvals"] = 0
+        snapshot = {key: expected[key] for key in (
+            "item_id", "attempt", "generation", "project_id", "repository", "pr_identity",
+            "head_sha", "base_sha", "candidate_sha", "policy_version", "run_id", "run_attempt", "run_event", "run_target_sha",
+            "required_checks", "required_approvals")}
+        snapshot.update({"pagination_complete": True, "checks": {"build": "success", "unit": "success"},
+                         "reviews": {"approvals": 0, "reviewers": 0, "complete": True,
+                                     "conflicts": 0, "malformed": 0, "changes_requested": False},
+                         "merged": False, "draft": False, "hold": False, "status": "success", "final": True})
+        transport = FixtureObservationTransport()
+        self.assertEqual("satisfied", transport.observe(expected, snapshot)["reviews"]["state"])
+        for field, wrong in (("run_id", "100"), ("run_attempt", 2), ("run_event", "push"), ("run_target_sha", "c"*40)):
+            result = transport.observe(expected, {**snapshot, field: wrong})
+            self.assertEqual("identity_mismatch", result["classification"], field)
+        bad_reviews = [
+            {"approvals": 2, "complete": True, "reviewers": 0, "conflicts": 0, "malformed": 0, "changes_requested": False},
+            {"approvals": 0, "complete": False, "reviewers": 0, "conflicts": 0, "malformed": 0, "changes_requested": False},
+            {"approvals": 0, "complete": True, "reviewers": 0, "conflicts": 0, "malformed": 0},
+            {"approvals": 0, "complete": True, "reviewers": 0, "conflicts": 0, "malformed": 0, "changes_requested": "false"},
+            {"approvals": True, "complete": True, "reviewers": 0, "conflicts": 0, "malformed": 0, "changes_requested": False},
+            {"approvals": 0, "complete": True, "reviewers": 0, "conflicts": 1, "malformed": 0, "changes_requested": False},
+        ]
+        for review in bad_reviews:
+            result = transport.observe(expected, {**snapshot, "reviews": review})
+            self.assertEqual("unknown", result["reviews"]["state"], review)
+
+        self.assertEqual("unknown", _review_state(None, 0)["state"])
+        self.assertEqual("unknown", _review_state("bad", 0)["state"])
+        contradictory = _review_state({"approvals": 2, "complete": True, "reviewers": 0,
+                                       "conflicts": 0, "malformed": 0, "changes_requested": False}, 2)
+        self.assertEqual("unknown", contradictory["state"])
+
+        rest = GitHubReadOnlyObservationAdapter
+        rows = [None]
+        mapped = rest._map_reviews(rows, {}, expected)
+        self.assertFalse(mapped["complete"])
+        self.assertGreater(mapped["malformed"], 0)
+        missing_reviewer = [{"state": "CHANGES_REQUESTED", "submitted_at": "2026-01-01T00:00:00Z",
+                             "commit_id": "b" * 40}]
+        mapped = rest._map_reviews(missing_reviewer, {}, expected)
+        self.assertFalse(mapped["complete"])
+        self.assertEqual("unknown", _review_state(mapped, 0)["state"])
+        unknown_state = [{"user": {"id": 2}, "state": "FUTURE_DECISION",
+                          "submitted_at": "2026-01-01T00:00:00Z"}]
+        self.assertFalse(rest._map_reviews(unknown_state, {}, expected)["complete"])
+        malformed_state = [{"user": {"id": 2}, "state": ["APPROVED"],
+                            "submitted_at": "2026-01-01T00:00:00Z"}]
+        self.assertFalse(rest._map_reviews(malformed_state, {}, expected)["complete"])
+        self.assertEqual("unknown", _review_state(rest._map_reviews(None, {}, expected), 0)["state"])
+        self.assertEqual("pending", _check_result("skipped"))
+        self.assertEqual("success", _check_result("success"))
+
+    def test_rest_malformed_review_rows_and_missing_reviewer_do_not_satisfy_zero_policy(self):
+        expected = copy.deepcopy(self.expected)
+        expected["required_approvals"] = 0
+        def malformed(rows):
+            rows["/repos/acme/widget/pulls/17/reviews?per_page=100&page=1"] = [None]
+        self.expected = expected
+        result = self.observe(malformed)
+        self.assertEqual("malformed_data", result["classification"])
+        self.assertNotEqual("candidate_checks_and_reviews_ready_merge_not_observed", result["classification"])
+
+        def missing_identity(rows):
+            rows["/repos/acme/widget/pulls/17/reviews?per_page=100&page=1"] = [
+                {"state":"CHANGES_REQUESTED", "submitted_at":"2026-01-01T00:00:00Z", "commit_id":"b"*40}]
+        result = self.observe(missing_identity)
+        self.assertEqual("malformed_data", result["classification"])
+        self.assertNotEqual("candidate_checks_and_reviews_ready_merge_not_observed", result["classification"])
+
     def test_merge_queue_eligibility_fails_closed_for_personal_private_unknown_owner_and_plan(self):
         def personal(rows):
             rows["/repos/acme/widget"].update(owner={"login":"acme","type":"User"}, private=False)
         result = self.observe(personal)
-        self.assertEqual("merge_queue_gate_ineligible", result["classification"])
+        self.assertEqual("candidate_checks_and_reviews_ready_merge_not_observed", result["classification"])
         self.assertEqual("ineligible", result["merge_queue_eligibility"]["state"])
         self.assertEqual("ineligible", result["merge_group_readiness"]["state"])
 
@@ -102,7 +227,7 @@ class GitHubObservationAdversarialTests(unittest.TestCase):
         def private_unknown_plan(rows):
             rows["/repos/acme/widget"].update(private=True, visibility="private")
         unknown_plan = self.observe(private_unknown_plan)
-        self.assertEqual("merge_queue_gate_unknown", unknown_plan["classification"])
+        self.assertEqual("candidate_checks_and_reviews_ready_merge_not_observed", unknown_plan["classification"])
         self.assertEqual("unknown", unknown_plan["merge_queue_eligibility"]["state"])
         self.assertEqual("unknown", unknown_plan["merge_group_readiness"]["state"])
 
@@ -120,7 +245,7 @@ class GitHubObservationAdversarialTests(unittest.TestCase):
         def incompatible(rows):
             rows[path]["content"] = base64.b64encode(b"name: CI\non:\n  pull_request:\njobs:\n  test:\n    runs-on: ubuntu-latest\n").decode()
         result=self.observe(incompatible)
-        self.assertEqual("merge_queue_gate_ineligible", result["classification"])
+        self.assertEqual("candidate_checks_and_reviews_ready_merge_not_observed", result["classification"])
         self.assertEqual("unsupported", result["workflow_merge_group_compatibility"]["state"])
         self.assertEqual("ineligible", result["merge_group_readiness"]["state"])
         self.assertFalse(result["merge_group_readiness"]["strict_freshness_relaxed"])
@@ -128,7 +253,7 @@ class GitHubObservationAdversarialTests(unittest.TestCase):
         def malformed(rows):
             rows[path]["content"] = "not base64!"
         unknown=self.observe(malformed)
-        self.assertEqual("merge_queue_gate_unknown", unknown["classification"])
+        self.assertEqual("candidate_checks_and_reviews_ready_merge_not_observed", unknown["classification"])
         self.assertEqual("unknown", unknown["workflow_merge_group_compatibility"]["state"])
         self.assertEqual("unknown", unknown["merge_group_readiness"]["state"])
         self.assertFalse(unknown["merge_group_readiness"]["strict_freshness_relaxed"])
@@ -250,13 +375,158 @@ class GitHubObservationAdversarialTests(unittest.TestCase):
             rows["/repos/acme/widget/pulls/17"].update(merged=True, merge_commit_sha="c"*40)
         # A post-merge run is classified separately, never treated as the PR candidate run.
         self.expected["run_event"] = "push"
+        self.expected["run_target_sha"] = "c"*40
         result=self.observe(wrong_event)
         self.expected["run_event"] = "pull_request"
-        self.assertEqual("natural_post_merge_push_run_observed", result["classification"])
+        self.expected["run_target_sha"] = "b"*40
+        self.assertEqual("natural_post_merge_push_run_with_unknown_gates", result["classification"])
         self.assertFalse(result["accepted"])
+
+    def test_natural_push_uses_separate_exact_candidate_check_evidence(self):
+        self.expected["run_event"] = "push"
+        self.expected["run_target_sha"] = "c"*40
+        def push(rows):
+            rows["/repos/acme/widget/actions/runs/99"].update(event="push", head_sha="c"*40, head_branch="main", pull_requests=[])
+            rows["/repos/acme/widget/pulls/17"].update(merged=True, merge_commit_sha="c"*40)
+            rows["/repos/acme/widget/actions/runs/99/attempts/1/jobs?per_page=100&page=1"]["jobs"] = [
+                {"id":201,"run_id":99,"head_sha":"c"*40,"name":"build","status":"completed","conclusion":"success","check_run_url":"https://api.github.com/repos/acme/widget/check-runs/20"},
+                {"id":202,"run_id":99,"head_sha":"c"*40,"name":"unit","status":"completed","conclusion":"success","check_run_url":"https://api.github.com/repos/acme/widget/check-runs/21"}]
+        result = self.observe(push)
+        self.assertEqual("natural_post_merge_push_run_observed", result["classification"])
+        self.assertEqual("success", result["checks"]["state"])
+        self.assertEqual("success", result["post_merge_checks"]["state"])
+        self.assertEqual("proven", result["post_merge_attempt_attribution"]["state"])
+
+        def failed_candidate(rows):
+            push(rows)
+            rows["/repos/acme/widget/commits/"+"c"*40+"/check-runs?per_page=100&page=1"]["check_runs"][1]["conclusion"] = "failure"
+        failed = self.observe(failed_candidate)
+        self.assertEqual("candidate_merge_observed_with_gate_failure", failed["classification"])
+        self.assertEqual("failure", failed["post_merge_checks"]["state"])
+
+        def held_failure(rows):
+            failed_candidate(rows)
+            self.expected["hold"] = True
+        held = self.observe(held_failure)
+        self.expected["hold"] = False
+        self.assertEqual("candidate_merge_observed_with_gate_failure", held["classification"])
+        self.assertTrue(held["hold"])
+        self.assertTrue(held["gate_failure_observed"])
+
+        def mismatched_candidate(rows):
+            push(rows)
+            rows["/repos/acme/widget/commits/"+"c"*40+"/check-runs?per_page=100&page=1"]["check_runs"][0]["head_sha"] = "d"*40
+        self.assertEqual("identity_mismatch", self.observe(mismatched_candidate)["classification"])
+
+        def missing_candidate(rows):
+            push(rows)
+            rows.pop("/repos/acme/widget/commits/"+"c"*40+"/check-runs?per_page=100&page=1")
+        self.assertEqual("missing_data", self.observe(missing_candidate)["classification"])
+
+        # Re-reading the same immutable historical run identity is stable and
+        # remains advisory; it cannot become acceptance or grant authority.
+        replay = self.observe(push)
+        self.assertEqual(result["snapshot_sha256"], replay["snapshot_sha256"])
+        self.assertFalse(replay["authoritative_acceptance"])
+
+    def test_post_merge_required_check_source_is_enforced_and_attempt_proof_stays_unknown(self):
+        self.expected["run_event"] = "push"
+        self.expected["run_target_sha"] = "c"*40
+        self.expected["required_check_sources"] = {"build":{"id":10,"slug":"trusted-ci"}}
+        def push(rows):
+            rows["/repos/acme/widget/actions/runs/99"].update(event="push", head_sha="c"*40, head_branch="main", pull_requests=[])
+            rows["/repos/acme/widget/pulls/17"].update(merged=True, merge_commit_sha="c"*40)
+            rows["/repos/acme/widget/commits/"+"b"*40+"/check-runs?per_page=100&page=1"].body["check_runs"][0]["app"]={"id":10,"slug":"trusted-ci"}
+            rows["/repos/acme/widget/actions/runs/99/attempts/1/jobs?per_page=100&page=1"]["jobs"] = [
+                {"id":201,"run_id":99,"head_sha":"c"*40,"name":"build","status":"completed","conclusion":"success","check_run_url":"https://api.github.com/repos/acme/widget/check-runs/20"},
+                {"id":202,"run_id":99,"head_sha":"c"*40,"name":"unit","status":"completed","conclusion":"success","check_run_url":"https://api.github.com/repos/acme/widget/check-runs/21"}]
+        def untrusted_candidate(rows):
+            push(rows)
+            rows["/repos/acme/widget/commits/"+"c"*40+"/check-runs?per_page=100&page=1"]["check_runs"][0]["app"]={"id":999,"slug":"untrusted-ci"}
+        mismatched=self.observe(untrusted_candidate)
+        self.assertEqual("identity_mismatch", mismatched["classification"])
+        self.assertIn("check_run_source", mismatched["mismatches"])
+
+        def trusted_candidate(rows):
+            untrusted_candidate(rows)
+            rows["/repos/acme/widget/commits/"+"c"*40+"/check-runs?per_page=100&page=1"]["check_runs"][0]["app"]={"id":10,"slug":"trusted-ci"}
+        observed=self.observe(trusted_candidate)
+        self.assertEqual("success", observed["post_merge_checks"]["state"])
+        self.assertEqual("proven", observed["post_merge_attempt_attribution"]["state"])
+        self.assertEqual("natural_post_merge_push_run_observed", observed["classification"])
+
+    def test_attempt_jobs_linkage_is_exact_and_missing_or_ambiguous_evidence_stays_unknown(self):
+        self.assertIn("/repos/acme/widget/actions/runs/99/attempts/1/jobs?per_page=100&page=1",
+                      self.observe_with_calls()[1])
+
+    def test_attempt_jobs_page_duplicates_and_bad_next_link_do_not_prove_linkage(self):
+        path="/repos/acme/widget/actions/runs/99/attempts/1/jobs"
+        first=f"{path}?per_page=1&page=1"; second=f"{path}?per_page=1&page=2"; third=f"{path}?per_page=1&page=3"
+        job={"id":101,"run_id":99,"head_sha":"b"*40,"name":"build","status":"completed","conclusion":"success","check_run_url":"https://api.github.com/repos/acme/widget/check-runs/10"}
+        calls=[]
+        def get(request, *, timeout_seconds):
+            calls.append(request)
+            if request==first:
+                return Response({"jobs":[job]},headers={"Link":f'<https://api.github.com{second}>; rel="next"'})
+            if request==second:
+                return Response({"jobs":[dict(job)]},headers={"Link":f'<https://api.github.com{third}>; rel="next"'})
+            if request==third:
+                return Response({"jobs":[]})
+            raise AssertionError(request)
+        adapter=GitHubReadOnlyObservationAdapter(get,clock=lambda:0,per_page=1)
+        jobs=adapter._pages(path,collection="jobs")
+        attribution=adapter._attribute_attempt_checks(
+            [{"id":10,"name":"build","head_sha":"b"*40}],jobs,self.expected,None)
+        self.assertEqual("unknown",attribution["state"])
+        self.assertEqual([first,second,third],calls)
+
+        def bad_link(request, *, timeout_seconds):
+            if request==first:
+                return Response({"jobs":[job]},headers={"Link":'<https://api.github.com/repos/acme/widget/actions/runs/99/attempts/1/jobs?per_page=1&page=3>; rel="next"'})
+            raise AssertionError(request)
+        adapter=GitHubReadOnlyObservationAdapter(bad_link,clock=lambda:0,per_page=1)
+        with self.assertRaises(ObservationFailure):
+            adapter._pages(path,collection="jobs")
+
+    def observe_with_calls(self, mutate=None):
+        calls=[]; rows=copy.deepcopy(self.responses)
+        if mutate: mutate(rows)
+        def get(path, *, timeout_seconds):
+            calls.append(path); value=rows.get(path)
+            return value if isinstance(value,Response) else Response(value) if value is not None else Response({},404)
+        result=GitHubReadOnlyObservationAdapter(get,clock=lambda:0).observe(self.expected)
+        return result,calls
+
+    def test_wrong_job_attempt_sha_link_and_job_conclusion_never_make_readiness_positive(self):
+        path="/repos/acme/widget/actions/runs/99/attempts/1/jobs?per_page=100&page=1"
+        mutations=(
+            lambda rows: rows[path]["jobs"][0].update(run_attempt=2),
+            lambda rows: rows[path]["jobs"][0].update(head_sha="d"*40),
+            lambda rows: rows[path]["jobs"][0].update(check_run_url="https://api.github.com/repos/other/repo/check-runs/10"),
+            lambda rows: rows[path]["jobs"][0].update(check_run_url="https://api.github.com/repos/acme/widget/check-runs/11"),
+            lambda rows: rows[path]["jobs"][0].update(conclusion="skipped"),
+        )
+        for mutate in mutations:
+            result,_=self.observe_with_calls(mutate)
+            self.assertNotEqual("candidate_checks_and_reviews_ready_merge_not_observed",result["classification"])
+            self.assertNotEqual("candidate_merge_observed",result["classification"])
+        def duplicate_job(rows): rows[path]["jobs"].append(copy.deepcopy(rows[path]["jobs"][0]))
+        result,_=self.observe_with_calls(duplicate_job)
+        self.assertEqual("required_gate_unknown",result["classification"])
+        def no_jobs(rows): rows.pop(path)
+        result,_=self.observe_with_calls(no_jobs)
+        self.assertEqual("required_gate_unknown",result["classification"])
+
+    def test_merge_queue_gate_is_separate_from_candidate_readiness(self):
+        self.expected.pop("required_workflows")
+        result=self.observe()
+        self.assertEqual("candidate_checks_and_reviews_ready_merge_not_observed",result["classification"])
+        self.assertEqual("unknown",result["merge_group_readiness"]["state"])
+        self.assertFalse(result["merge_group_readiness"]["provider_write_authorized"])
 
     def test_natural_push_conflicts_with_explicit_unmerged_pr(self):
         self.expected["run_event"] = "push"
+        self.expected["run_target_sha"] = "c"*40
         def push(rows):
             rows["/repos/acme/widget/actions/runs/99"].update(event="push", head_sha="c"*40, head_branch="main", pull_requests=[])
         result = self.observe(push)
@@ -424,6 +694,29 @@ class DryRunSchedulerRestartTests(unittest.TestCase):
                     "workflows":[{"path":".github/workflows/private-ci.yml","checks":["synthetic-check"],"state":"unknown"}]},
                 "merge_group_readiness":{"state":"unknown","provider_write_authorized":False,"strict_freshness_relaxed":False},
                 "authoritative_acceptance":False,"provider_write_authorized":False,"locks_may_be_released":False}
+
+    def test_capture_normalization_preserves_attribution_and_downgrades_unproven_positive(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db=sqlite3.connect(os.path.join(directory,"capture.sqlite3"),isolation_level=None)
+            rc=ReleaseCoordinator(db,enabled=True)
+            result={"classification":"candidate_checks_and_reviews_ready_merge_not_observed",
+                    "pagination_complete":True,"snapshot_sha256":"a"*64,
+                    "checks":{"state":"success"},"reviews":{"state":"satisfied"},
+                    "check_attempt_attribution":{"state":"unknown","reason":"unlinked"},
+                    "post_merge_attempt_attribution":{"state":"not_applicable"}}
+            captured=rc.record_observation_capture(result,source="synthetic",observer="test",
+                captured_at="2026-01-01T00:00:00Z",authentication="fixture",input_sha256="b"*64)
+            self.assertEqual("required_gate_unknown",captured["classification"])
+            self.assertEqual("unknown",captured["summary"]["check_attempt_attribution"]["state"])
+            stored=json.loads(db.execute("SELECT result FROM release_observation_captures").fetchone()[0])
+            self.assertEqual(captured["classification"],stored["classification"])
+            self.assertEqual("success",stored["checks"]["state"])
+            self.assertEqual("satisfied",stored["reviews"]["state"])
+            self.assertFalse(stored["authoritative_acceptance"])
+            forged={**result,"check_attempt_attribution":{"state":"proven"}}
+            downgraded=rc.record_observation_capture(forged,source="synthetic",observer="forged",
+                captured_at="2026-01-01T00:01:00Z",authentication="fixture",input_sha256="c"*64)
+            self.assertEqual("required_gate_unknown",downgraded["classification"])
 
     def test_live_observation_schedule_persists_capture_and_deduplicates_restart(self):
         with tempfile.TemporaryDirectory() as directory:
