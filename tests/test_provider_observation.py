@@ -528,6 +528,55 @@ class GitHubObservationAdversarialTests(unittest.TestCase):
         self.assertEqual("required_gate_unknown",result["classification"])
         self.assertEqual("unknown",result["check_attempt_attribution"]["state"])
 
+    def test_missing_pr_run_association_is_unknown_but_explicit_other_pr_conflicts(self):
+        def missing(rows):
+            rows["/repos/acme/widget/actions/runs/99"].pop("pull_requests")
+        result=self.observe(missing)
+        self.assertEqual("required_gate_unknown",result["classification"])
+        self.assertEqual(["run_pull_request"],result["identity_unknowns"])
+        self.assertNotIn("run_pull_request",result.get("mismatches", []))
+
+        def empty(rows):
+            rows["/repos/acme/widget/actions/runs/99"]["pull_requests"]=[]
+        result=self.observe(empty)
+        self.assertEqual("required_gate_unknown",result["classification"])
+        self.assertEqual(["run_pull_request"],result["identity_unknowns"])
+
+        def conflicting(rows):
+            rows["/repos/acme/widget/actions/runs/99"]["pull_requests"]=[{"number":18}]
+        result=self.observe(conflicting)
+        self.assertEqual("identity_mismatch",result["classification"])
+        self.assertIn("run_pull_request",result["mismatches"])
+
+        for malformed_number in (17.0, True, "17", None):
+            def malformed(rows, number=malformed_number):
+                rows["/repos/acme/widget/actions/runs/99"]["pull_requests"]=[{"number":number}]
+            result=self.observe(malformed)
+            self.assertEqual("required_gate_unknown",result["classification"],repr(malformed_number))
+            self.assertEqual(["run_pull_request"],result["identity_unknowns"])
+            self.assertNotIn("run_pull_request",result.get("mismatches", []))
+
+        def expected_plus_malformed(rows):
+            rows["/repos/acme/widget/actions/runs/99"]["pull_requests"]=[{"number":17},{"number":17.0}]
+        result=self.observe(expected_plus_malformed)
+        self.assertEqual("required_gate_unknown",result["classification"])
+
+        pr={"number":1,"head":{"sha":"b"*40,"ref":"feature"},
+            "base":{"sha":"a"*40,"ref":"main","repo":{"full_name":"acme/widget"}}}
+        run={"id":99,"run_attempt":1,"head_sha":"b"*40,"head_branch":"feature",
+            "event":"pull_request","repository":{"full_name":"acme/widget"},
+            "pull_requests":[{"number":True}]}
+        expected={"pr_number":1,"head_sha":"b"*40,"base_sha":"a"*40,
+            "head_ref":"feature","base_ref":"main","repository":"acme/widget",
+            "run_id":99,"run_attempt":1,"candidate_sha":"c"*40}
+        unknowns=[]
+        mismatches=GitHubReadOnlyObservationAdapter._identity(pr,run,None,expected,unknowns)
+        self.assertEqual(["run_pull_request"],unknowns)
+        self.assertEqual([],mismatches)
+
+        jobs_path="/repos/acme/widget/actions/runs/99/attempts/1/jobs?per_page=100&page=1"
+        check_path="/repos/acme/widget/commits/"+"b"*40+"/check-runs?per_page=100&page=1"
+
         def duplicate_named_check_linked_to_unrelated_job(rows):
             rows[check_path].body["check_runs"].append({"id":12,"name":"build","head_sha":"b"*40,"status":"completed","conclusion":"success"})
             rows[jobs_path]["jobs"].append({"id":103,"run_id":99,"head_sha":"b"*40,"name":"unrelated","status":"completed","conclusion":"success","check_run_url":"https://api.github.com/repos/acme/widget/check-runs/12"})
@@ -548,6 +597,29 @@ class GitHubObservationAdversarialTests(unittest.TestCase):
         result=self.observe(push_with_renamed_job)
         self.assertEqual("natural_post_merge_push_run_with_unknown_gates",result["classification"])
         self.assertEqual("unknown",result["post_merge_attempt_attribution"]["state"])
+
+    def test_skipped_required_check_has_a_distinct_fail_closed_diagnostic(self):
+        path="/repos/acme/widget/commits/"+"b"*40+"/check-runs?per_page=100&page=1"
+        def skip_build(rows):
+            rows[path].body["check_runs"][0].update(status="completed",conclusion="skipped")
+        result=self.observe(skip_build)
+        self.assertEqual("required_gate_unknown",result["classification"])
+        self.assertEqual("required_check_run_skipped",result["check_attempt_attribution"]["reason"])
+        self.assertEqual(2,result["check_attempt_attribution"]["required_check_count"])
+        self.assertEqual(0,result["check_attempt_attribution"]["linked_check_count"])
+
+    def test_duplicate_required_check_rows_do_not_inflate_linked_count(self):
+        path="/repos/acme/widget/commits/"+"b"*40+"/check-runs?per_page=100&page=1"
+        def duplicate(rows):
+            duplicate_row=dict(rows[path].body["check_runs"][0])
+            duplicate_row["id"]=99
+            rows[path].body["check_runs"].append(duplicate_row)
+        result=self.observe(duplicate)
+        attribution=result["check_attempt_attribution"]
+        self.assertEqual("required_gate_unknown",result["classification"])
+        self.assertEqual("required_check_run_missing_or_ambiguous",attribution["reason"])
+        self.assertEqual(0,attribution["linked_check_count"])
+        self.assertEqual(2,attribution["required_check_count"])
 
     def test_merge_queue_gate_is_separate_from_candidate_readiness(self):
         self.expected.pop("required_workflows")
@@ -749,6 +821,39 @@ class DryRunSchedulerRestartTests(unittest.TestCase):
             downgraded=rc.record_observation_capture(forged,source="synthetic",observer="forged",
                 captured_at="2026-01-01T00:01:00Z",authentication="fixture",input_sha256="c"*64)
             self.assertEqual("required_gate_unknown",downgraded["classification"])
+
+    def test_capture_keeps_allowlisted_mismatch_and_attribution_diagnostics_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db=sqlite3.connect(os.path.join(directory,"capture.sqlite3"),isolation_level=None)
+            rc=ReleaseCoordinator(db,enabled=True)
+            result={"classification":"identity_mismatch","pagination_complete":True,
+                "mismatches":["base_ref","run_target_sha","private-provider-value"],
+                "check_attempt_attribution":{"state":"unknown","reason":"required_check_job_name_mismatch",
+                    "required_check_count":5,"linked_check_count":2,"checks":[{"name":"private check"}]},
+                "post_merge_attempt_attribution":{"state":"unknown","reason":"required_check_run_skipped",
+                    "required_check_count":5,"linked_check_count":3,"skipped_check_run_count":1},
+                "provenance":{"transport":"injected_authenticated_get","source":"injected_get_callable"}}
+            captured=rc.record_observation_capture(result,source="synthetic",observer="test",
+                captured_at="2026-01-01T00:00:00Z",authentication="fixture",input_sha256="d"*64)
+            summary=captured["summary"]
+            self.assertEqual(2,summary["schema_version"])
+            self.assertEqual(["base_ref","run_target_sha"],summary["identity_mismatches"])
+            self.assertEqual("required_check_job_name_mismatch",summary["check_attempt_attribution"]["reason"])
+            self.assertEqual(2,summary["check_attempt_attribution"]["linked_check_count"])
+            self.assertEqual("required_check_run_skipped",summary["post_merge_attempt_attribution"]["reason"])
+            encoded=json.dumps(summary)
+            self.assertNotIn("private-provider-value",encoded)
+            self.assertNotIn("private check",encoded)
+            falsely_ready={**result,"classification":"candidate_checks_and_reviews_ready_merge_not_observed",
+                "identity_unknowns":["run_pull_request"]}
+            guarded=rc.record_observation_capture(falsely_ready,source="synthetic",observer="identity-unknown",
+                captured_at="2026-01-01T00:01:00Z",authentication="fixture",input_sha256="f"*64)
+            self.assertEqual("required_gate_unknown",guarded["summary"]["classification"])
+            self.assertEqual(["run_pull_request"],guarded["summary"]["identity_unknowns"])
+            malformed={**result,"check_attempt_attribution":{"state":[],"reason":{},"required_check_count":True}}
+            safe=rc.record_observation_capture(malformed,source="synthetic",observer="malformed",
+                captured_at="2026-01-01T00:02:00Z",authentication="fixture",input_sha256="e"*64)
+            self.assertEqual({"state":"unknown"},safe["summary"]["check_attempt_attribution"])
 
     def test_live_observation_schedule_persists_capture_and_deduplicates_restart(self):
         with tempfile.TemporaryDirectory() as directory:

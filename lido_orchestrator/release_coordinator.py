@@ -1353,12 +1353,56 @@ class ReleaseCoordinator:
         pagination=result.get("pagination_complete")
         if type(pagination) is not bool:
             pagination=None
-        sanitized={"schema_version":1,"classification":classification,
+        identity_problem = bool(result.get("mismatches") or result.get("identity_unknowns"))
+        if identity_problem and classification in {
+                "candidate_checks_and_reviews_ready_merge_not_observed", "checks_reviews_and_run_final",
+                "candidate_merge_observed", "natural_post_merge_push_run_observed"}:
+            classification = {
+                "candidate_checks_and_reviews_ready_merge_not_observed":"required_gate_unknown",
+                "checks_reviews_and_run_final":"required_gate_unknown",
+                "candidate_merge_observed":"candidate_merge_observed_with_unknown_gates",
+                "natural_post_merge_push_run_observed":"natural_post_merge_push_run_with_unknown_gates",
+            }[classification]
+        sanitized={"schema_version":2,"classification":classification,
                    "authority":"advisory_shadow_only","advisory_only":True,
                    "authoritative_acceptance":False,"provider_write_authorized":False,
                    "locks_may_be_released":False,"pagination_complete":pagination}
-        sanitized["check_attempt_attribution"]={"state": attribution.get("state") if type(attribution) is dict and attribution.get("state") in {"proven","unknown","not_applicable"} else "unknown"}
-        sanitized["post_merge_attempt_attribution"]={"state": post_attribution.get("state") if type(post_attribution) is dict and post_attribution.get("state") in {"proven","unknown","not_applicable"} else "unknown"}
+        attribution_reasons={"attempt_jobs_unavailable","malformed_or_mismatched_attempt_job_identity",
+            "attempt_job_attempt_mismatch","attempt_job_check_run_link_missing","attempt_job_check_run_link_malformed",
+            "check_run_identity_missing_or_duplicate","required_check_run_missing",
+            "required_check_run_skipped","required_check_run_not_successful","required_check_run_missing_or_ambiguous",
+            "required_check_job_link_missing_or_ambiguous","required_check_job_name_mismatch",
+            "required_check_job_not_successful","exact_attempt_jobs_linked_to_required_check_runs",
+            "deadline_exceeded","transport_failure","rate_limited","authentication_failure","access_denied",
+            "missing_data","provider_failure","malformed_data","malformed_pagination","limit_exceeded"}
+        def clean_attribution(value):
+            value=value if type(value) is dict else {}
+            state=value.get("state")
+            clean={"state":state if type(state) is str and state in {"proven","unknown","not_applicable"} else "unknown"}
+            reason=value.get("reason")
+            if type(reason) is str and reason in attribution_reasons:
+                clean["reason"]=reason
+            for key in ("required_check_count","linked_check_count","skipped_check_run_count"):
+                count=value.get(key)
+                if type(count) is int and 0 <= count <= 100:
+                    clean[key]=count
+            return clean
+        sanitized["check_attempt_attribution"]=clean_attribution(attribution)
+        sanitized["post_merge_attempt_attribution"]=clean_attribution(post_attribution)
+        # Identity mismatch labels are fixed field names from the adapter, not
+        # provider values. Retaining this allowlist makes drift diagnosable
+        # without persisting repository refs, SHAs, check names, or response bodies.
+        identity_fields={"pr_number","head_sha","base_sha","head_ref","base_ref","base_repository",
+            "run_id","run_head_sha","run_repository","run_head_ref","run_attempt","run_pull_request",
+            "deployment_id","deployment_sha","repository_full_name","repository_owner","check_run_head_sha",
+            "commit_status_sha","check_run_source","post_merge_check_run_head_sha","post_merge_commit_status_sha",
+            "run_event","run_target_sha","malformed_pr_or_run_identity"}
+        mismatches=result.get("mismatches")
+        if type(mismatches) is list:
+            sanitized["identity_mismatches"]=sorted({item for item in mismatches if type(item) is str and item in identity_fields})[:32]
+        unknowns=result.get("identity_unknowns")
+        if type(unknowns) is list:
+            sanitized["identity_unknowns"]=sorted({item for item in unknowns if type(item) is str and item in identity_fields})[:32]
         for key in ("checks", "post_merge_checks", "reviews", "workflow_attempt_jobs"):
             value=result.get(key)
             state=value.get("state") if type(value) is dict else None
