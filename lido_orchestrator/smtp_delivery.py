@@ -54,7 +54,7 @@ def parse_config(text: str) -> SMTPConfig:
             key, value = line.split("=", 1)
             if key == "SMTP_SUBJECT_PREFIX" and len(value)>=2 and value[0]==value[-1] and value[0] in "\"'":
                 value=value[1:-1]
-            if key not in (_REQUIRED | set(_UPPER_MAP)) or key in values or not value or value != value.strip():
+            if key not in (_REQUIRED | {"security", "subject_prefix"} | set(_UPPER_MAP)) or key in values or not value or value != value.strip():
                 raise ValueError
             values[key] = value
         # Accept both the phase-9 explicit schema and the established uppercase
@@ -64,7 +64,8 @@ def parse_config(text: str) -> SMTPConfig:
             mapped = {_UPPER_MAP[k]: v for k, v in values.items()}
             mapped.update(enabled="true", timeout="10", min_interval="2")
             values = mapped
-        elif values.keys() != _REQUIRED:
+        elif set(values) not in (_REQUIRED, _REQUIRED | {"security"}, _REQUIRED | {"subject_prefix"},
+                                 _REQUIRED | {"security", "subject_prefix"}):
             raise ValueError
         if values["enabled"] not in ("true", "false"):
             raise ValueError
@@ -82,7 +83,7 @@ def parse_config(text: str) -> SMTPConfig:
         key = b""
         security = values.get("security", "starttls").lower()
         prefix = values.get("subject_prefix", "[Lido]")
-        if security != "starttls" or not prefix or len(prefix) > 100 or not prefix.isascii() or not prefix.isprintable():
+        if security not in ("starttls", "smtps") or not prefix or len(prefix) > 100 or not prefix.isascii() or not prefix.isprintable():
             raise ValueError
         return SMTPConfig(values["enabled"] == "true", host, port, sender, recipients,
                           values["username"], values["password"], timeout, interval, key, prefix, security)
@@ -178,9 +179,10 @@ def _unb64(value: str) -> bytes:
 
 
 class SMTPOutboxAdapter:
-    def __init__(self, engine, config: SMTPConfig, *, clock=time.time, monotonic=time.monotonic, smtp_factory=None):
+    def __init__(self, engine, config: SMTPConfig, *, clock=time.time, monotonic=time.monotonic, smtp_factory=None, smtp_ssl_factory=None):
         self.engine, self.config, self.clock = engine, config, clock
         self.smtp_factory = smtp_factory or smtplib.SMTP
+        self.smtp_ssl_factory = smtp_ssl_factory or smtplib.SMTP_SSL
 
     def deliver_once(self, *, limit: int = 10, event_id: str | None = None) -> int:
         if not self.config.enabled:
@@ -232,15 +234,30 @@ class SMTPOutboxAdapter:
         msg["Date"] = formatdate(self.clock(), usegmt=True)
         msg.set_content(f"A supervisor review is available.\nEvent identifier: {event_id}\nReceipt: {receipt}\n")
         try:
-            with self.smtp_factory(self.config.host, self.config.port, timeout=self.config.timeout) as smtp:
-                smtp.ehlo()
-                smtp.starttls(context=ssl.create_default_context())
-                smtp.ehlo()
-                smtp.login(self.config.username, self.config.password)
-                refused = smtp.send_message(msg, from_addr=self.config.sender, to_addrs=list(self.config.recipients))
-                if refused is None: refused = {}
-                if not isinstance(refused, dict) or set(refused) or len(refused) != 0:
-                    raise RuntimeError("SMTP delivery failed")
+            if self.config.security == "smtps":
+                # Implicit TLS starts before the SMTP greeting or any SMTP data.
+                with self.smtp_ssl_factory(self.config.host, self.config.port,
+                                           timeout=self.config.timeout,
+                                           context=ssl.create_default_context()) as smtp:
+                    smtp.ehlo()
+                    self._authenticate_and_send(smtp, msg)
+            elif self.config.security == "starttls":
+                with self.smtp_factory(self.config.host, self.config.port, timeout=self.config.timeout) as smtp:
+                    smtp.ehlo()
+                    smtp.starttls(context=ssl.create_default_context())
+                    smtp.ehlo()
+                    self._authenticate_and_send(smtp, msg)
+            else:
+                # SMTPConfig is public and may be constructed without parse_config.
+                # Reject unsupported modes instead of silently choosing STARTTLS.
+                raise RuntimeError("unsupported SMTP security mode")
         except Exception:
             # Never include server, account, message, or credential data in errors/logs.
             raise RuntimeError("SMTP delivery failed") from None
+
+    def _authenticate_and_send(self, smtp, msg: EmailMessage) -> None:
+        smtp.login(self.config.username, self.config.password)
+        refused = smtp.send_message(msg, from_addr=self.config.sender, to_addrs=list(self.config.recipients))
+        if refused is None: refused = {}
+        if not isinstance(refused, dict) or set(refused) or len(refused) != 0:
+            raise RuntimeError("SMTP delivery failed")
