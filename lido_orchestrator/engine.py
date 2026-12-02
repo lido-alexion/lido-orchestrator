@@ -137,7 +137,17 @@ class Engine:
         CREATE TABLE IF NOT EXISTS outbox(id TEXT PRIMARY KEY, event_type TEXT NOT NULL,
           payload TEXT NOT NULL, created REAL NOT NULL, delivered REAL,
           available_at REAL NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
-          lease_token TEXT, lease_until REAL);
+          lease_token TEXT, lease_until REAL, delivered_recipient TEXT,
+          target_supervisor_id TEXT, target_generation INTEGER, target_recipient TEXT);
+        CREATE TABLE IF NOT EXISTS supervisor_comment_handoffs(
+          issue_key TEXT NOT NULL, reference TEXT NOT NULL, issue_url TEXT NOT NULL,
+          sender_id TEXT NOT NULL, sender_generation INTEGER NOT NULL,
+          target_id TEXT NOT NULL, target_generation INTEGER NOT NULL, recipient TEXT NOT NULL,
+          body_sha256 TEXT NOT NULL, state TEXT NOT NULL, comment_id TEXT, comment_url TEXT,
+          created REAL NOT NULL, updated REAL NOT NULL,
+          PRIMARY KEY(issue_key,reference));
+        CREATE UNIQUE INDEX IF NOT EXISTS supervisor_comment_pointer_unique
+          ON supervisor_comment_handoffs(issue_key,comment_id) WHERE comment_id IS NOT NULL;
         CREATE TABLE IF NOT EXISTS dispatch_intents(task_id TEXT PRIMARY KEY REFERENCES tasks(id),
           intent_key TEXT NOT NULL UNIQUE, state TEXT NOT NULL, created REAL NOT NULL, delivered REAL, claimed REAL);
         CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT, at REAL NOT NULL, action TEXT NOT NULL,
@@ -164,7 +174,10 @@ class Engine:
         outbox_columns = {r[1] for r in self.db.execute("PRAGMA table_info(outbox)")}
         for name, declaration in (("available_at", "REAL NOT NULL DEFAULT 0"),
                                   ("attempts", "INTEGER NOT NULL DEFAULT 0"),
-                                  ("lease_token", "TEXT"), ("lease_until", "REAL")):
+                                  ("lease_token", "TEXT"), ("lease_until", "REAL"),
+                                  ("delivered_recipient", "TEXT"),
+                                  ("target_supervisor_id", "TEXT"), ("target_generation", "INTEGER"),
+                                  ("target_recipient", "TEXT")):
             if name not in outbox_columns:
                 self.db.execute(f"ALTER TABLE outbox ADD COLUMN {name} {declaration}")
         task_columns = {r[1] for r in self.db.execute("PRAGMA table_info(tasks)")}
@@ -293,8 +306,22 @@ class Engine:
                     sql += " AND id=?"
                     params += (event_id,)
                 if recipient is not None:
-                    sql += " AND EXISTS (SELECT 1 FROM events e JOIN tasks t ON t.id=e.task_id JOIN supervisors s ON s.id=t.supervisor_id JOIN supervisor_recipients r ON r.supervisor_id=s.id WHERE e.id=substr(outbox.id,8) AND r.recipient=? AND r.enabled=1 AND t.supervisor_generation=s.generation AND s.revoked IS NULL AND s.lifecycle='active' AND COALESCE(s.heartbeat,s.created)+?>?)"
-                    params += (recipient, self.supervisor_stale_seconds, now)
+                    sql += " AND (outbox.event_type!='supervisor.comment_notification' OR " \
+                        "COALESCE((SELECT value FROM control WHERE key='emergency_stop'),'1')='0')"
+                    sql += " AND ((outbox.event_type IN ('worker.escalation','worker.supervisor_decision') " \
+                        "AND EXISTS (SELECT 1 FROM events e JOIN tasks t ON t.id=e.task_id " \
+                        "JOIN supervisors s ON s.id=t.supervisor_id JOIN supervisor_recipients r ON r.supervisor_id=s.id " \
+                        "WHERE e.id=substr(outbox.id,8) AND r.recipient=? AND r.enabled=1 " \
+                        "AND t.supervisor_generation=s.generation AND s.revoked IS NULL AND s.lifecycle='active' " \
+                        "AND COALESCE(s.heartbeat,s.created)+?>?)) OR " \
+                        "(outbox.event_type='supervisor.comment_notification' AND EXISTS (" \
+                        "SELECT 1 FROM supervisors s JOIN supervisor_recipients r ON r.supervisor_id=s.id " \
+                        "WHERE s.id=outbox.target_supervisor_id AND s.generation=outbox.target_generation " \
+                        "AND outbox.target_recipient=? AND r.recipient=outbox.target_recipient " \
+                        "AND r.enabled=1 AND s.revoked IS NULL AND s.lifecycle='active' " \
+                        "AND COALESCE(s.heartbeat,s.created)+?>?)))"
+                    params += (recipient, self.supervisor_stale_seconds, now,
+                               recipient, self.supervisor_stale_seconds, now)
                 rows = self.db.execute(sql + " ORDER BY created LIMIT ?", params + (limit,)).fetchall()
                 result = []
                 for row in rows:
@@ -340,7 +367,51 @@ class Engine:
     def supervisor_outbox_eligible(self, event_id: str, recipient: str, event_type: str | None = None) -> bool:
         """Check current lifecycle, generation, task scope, and exact delivery binding."""
         now = self.clock()
+        stop = self.db.execute("SELECT value FROM control WHERE key='emergency_stop'").fetchone()
+        if not stop or stop[0] != "0":
+            return False
         allowed = ("worker.escalation", "worker.supervisor_decision")
+        if event_type == "supervisor.comment_notification":
+            notification = self.db.execute(
+                "SELECT payload,target_supervisor_id,target_generation,target_recipient FROM outbox "
+                "WHERE id=? AND event_type=?", (event_id, event_type)).fetchone()
+            if not notification:
+                return False
+            try:
+                payload = json.loads(notification["payload"])
+                _, _, _, issue_key = self._canonical_github_issue(payload["issue_url"])
+                self._canonical_github_comment(payload["issue_url"], payload["comment_url"])
+                reference = payload["reference"]
+                digest = hashlib.sha256(f"{issue_key}\0{reference}".encode()).hexdigest()
+                if event_id != "supervisor-comment:" + digest:
+                    return False
+            except Exception:
+                return False
+            handoff = self.db.execute(
+                "SELECT recipient FROM supervisor_comment_handoffs "
+                "WHERE issue_key=? AND reference=? AND target_id=? AND target_generation=?",
+                (issue_key, reference, notification["target_supervisor_id"],
+                 notification["target_generation"])).fetchone()
+            if (not handoff or handoff["recipient"] != recipient
+                    or notification["target_recipient"] != recipient):
+                return False
+            owner = self.db.execute(
+                "SELECT o.supervisor_id,o.generation,r.generation AS declared_generation "
+                "FROM responsibility_owners o JOIN responsibilities r ON r.work_key=o.work_key "
+                "AND r.supervisor_id=o.supervisor_id AND r.generation=o.generation WHERE o.work_key=?",
+                (issue_key,)).fetchone()
+            if (not owner or owner["supervisor_id"] != notification["target_supervisor_id"]
+                    or owner["generation"] != notification["target_generation"]
+                    or owner["declared_generation"] != notification["target_generation"]):
+                return False
+            return self.db.execute(
+                "SELECT 1 FROM outbox o JOIN supervisors s ON s.id=o.target_supervisor_id "
+                "JOIN supervisor_recipients r ON r.supervisor_id=s.id "
+                "WHERE o.id=? AND o.event_type=? AND o.target_generation=s.generation "
+                "AND o.target_recipient=? AND r.recipient=o.target_recipient AND r.enabled=1 "
+                "AND s.revoked IS NULL AND s.lifecycle='active' "
+                "AND COALESCE(s.heartbeat,s.created)+?>?",
+                (event_id, event_type, recipient, self.supervisor_stale_seconds, now)).fetchone() is not None
         if event_type is not None and event_type not in allowed: return False
         sql = "SELECT 1 FROM outbox o JOIN events e ON e.id=substr(o.id,8) JOIN tasks t ON t.id=e.task_id JOIN supervisors s ON s.id=t.supervisor_id JOIN supervisor_recipients r ON r.supervisor_id=s.id WHERE o.id=? AND o.event_type IN (?,?) AND r.recipient=? AND r.enabled=1 AND t.supervisor_generation=s.generation AND s.revoked IS NULL AND s.lifecycle='active' AND COALESCE(s.heartbeat,s.created)+?>?"
         params = (event_id, *allowed, recipient, self.supervisor_stale_seconds, now)
@@ -348,7 +419,8 @@ class Engine:
             sql += " AND o.event_type=?"; params += (event_type,)
         return self.db.execute(sql, params).fetchone() is not None
 
-    def acknowledge_outbox(self, event_id: str, *, actor: str, claim_token: str | None = None):
+    def acknowledge_outbox(self, event_id: str, *, actor: str, claim_token: str | None = None,
+                           recipient: str | None = None):
         if not actor.strip(): raise ValueError("actor required")
         with self._lock:
             self.db.execute("BEGIN IMMEDIATE")
@@ -358,7 +430,7 @@ class Engine:
                     raise ValueError("outbox event is leased by another delivery attempt")
                 if claim_token is not None and (not row or row["lease_token"] != claim_token):
                     raise ValueError("outbox claim is missing, expired, or no longer owned")
-                changed = self.db.execute("UPDATE outbox SET delivered=?,lease_token=NULL,lease_until=NULL WHERE id=? AND delivered IS NULL", (self.clock(), event_id)).rowcount
+                changed = self.db.execute("UPDATE outbox SET delivered=?,delivered_recipient=?,lease_token=NULL,lease_until=NULL WHERE id=? AND delivered IS NULL", (self.clock(), recipient, event_id)).rowcount
                 if not changed: raise ValueError("outbox event is missing or already acknowledged")
                 self._audit("outbox_acknowledged", event_id, {"actor": actor})
                 self.db.execute("COMMIT")
@@ -833,6 +905,204 @@ class Engine:
             self.db.execute("COMMIT")
         except Exception:
             self.db.execute("ROLLBACK"); raise
+
+    @staticmethod
+    def _canonical_github_issue(issue_url: str) -> tuple[str, str, int, str]:
+        if not isinstance(issue_url, str) or len(issue_url) > 500:
+            raise ValueError("canonical GitHub issue URL required")
+        parts = urlsplit(issue_url)
+        match = re.fullmatch(r"/([A-Za-z0-9_.-]{1,100})/([A-Za-z0-9_.-]{1,100})/issues/([1-9][0-9]{0,17})", parts.path)
+        if (parts.scheme != "https" or parts.netloc.lower() != "github.com" or parts.query or parts.fragment
+                or parts.username or parts.password or not match):
+            raise ValueError("canonical GitHub issue URL required")
+        owner, repository, number_text = match.groups()
+        if owner in (".", "..") or repository in (".", "..") or repository.lower().endswith(".git"):
+            raise ValueError("canonical GitHub issue URL required")
+        number = int(number_text)
+        canonical = f"https://github.com/{owner}/{repository}/issues/{number}"
+        key, _ = Engine.normalize_responsibility({
+            "repository": f"https://github.com/{owner}/{repository}",
+            "issue": number, "description": "canonical GitHub issue"})
+        return owner, repository, number, key
+
+    @staticmethod
+    def _canonical_github_comment(issue_url: str, comment_url: str) -> tuple[int, str]:
+        owner, repository, number, issue_key = Engine._canonical_github_issue(issue_url)
+        match = re.fullmatch(
+            rf"https://github\.com/{re.escape(owner)}/{re.escape(repository)}/issues/{number}#issuecomment-([1-9][0-9]{{0,17}})",
+            comment_url if isinstance(comment_url, str) else "")
+        if not match:
+            raise ValueError("canonical existing GitHub issue comment URL required")
+        return int(match.group(1)), issue_key
+
+    def raise_supervisor_comment_notification(self, sender_id: str, *, sender_generation: int,
+                                             token: str, target_id: str, target_generation: int,
+                                             issue_url: str, comment_url: str, reference: str,
+                                             smtp_recipient: str, smtp_enabled: bool) -> dict[str, Any]:
+        """Queue a pointer to an already-posted comment; never contacts GitHub."""
+        if smtp_enabled is not True:
+            raise ValueError("SMTP notification requires explicit enablement")
+        if (not isinstance(reference, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,99}", reference)
+                or type(sender_generation) is not int or type(target_generation) is not int
+                or sender_generation < 1 or target_generation < 1):
+            raise ValueError("invalid comment notification input")
+        comment_id, issue_key = self._canonical_github_comment(issue_url, comment_url)
+        owner, repository, issue_number, _ = self._canonical_github_issue(issue_url)
+        canonical_issue = f"https://github.com/{owner}/{repository}/issues/{issue_number}"
+        now = self.clock()
+        with self._lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                sender = self._responsibility_auth(sender_id, token, sender_generation)
+                if not self._supervisor_is_live(sender, now):
+                    raise ValueError("sender generation is not active")
+                stop = self.db.execute("SELECT value FROM control WHERE key='emergency_stop'").fetchone()
+                if not stop or stop[0] != "0":
+                    raise ValueError("emergency stop blocks comment notification")
+                target = self.db.execute("SELECT * FROM supervisors WHERE id=?", (target_id,)).fetchone()
+                if (not target or target["generation"] != target_generation
+                        or not self._supervisor_is_live(target, now)):
+                    raise ValueError("target supervisor generation is not active")
+                owner_row = self.db.execute(
+                    "SELECT o.supervisor_id,o.generation,r.generation AS declared_generation "
+                    "FROM responsibility_owners o JOIN responsibilities r ON r.work_key=o.work_key "
+                    "AND r.supervisor_id=o.supervisor_id AND r.generation=o.generation WHERE o.work_key=?",
+                    (issue_key,)).fetchone()
+                if (not owner_row or owner_row["supervisor_id"] != target_id
+                        or owner_row["generation"] != target_generation
+                        or owner_row["declared_generation"] != target_generation):
+                    raise ValueError("canonical issue owner does not match exact target generation")
+                recipients = self.db.execute(
+                    "SELECT recipient FROM supervisor_recipients WHERE supervisor_id=? AND enabled=1 ORDER BY recipient",
+                    (target_id,)).fetchall()
+                if len(recipients) != 1 or smtp_recipient != recipients[0]["recipient"]:
+                    raise ValueError("SMTP recipient must match the target's one exact active binding")
+                digest = hashlib.sha256(f"{issue_key}\0{reference}".encode()).hexdigest()
+                outbox_id = "supervisor-comment:" + digest
+                payload = json.dumps({"reference": reference, "issue_url": canonical_issue,
+                    "comment_url": comment_url, "sender_id": sender_id,
+                    "target_id": target_id, "target_generation": target_generation}, sort_keys=True)
+                try:
+                    self.db.execute("INSERT INTO supervisor_comment_handoffs "
+                        "(issue_key,reference,issue_url,sender_id,sender_generation,target_id,target_generation,recipient,body_sha256,state,comment_id,comment_url,created,updated) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,'queued',?,?,?,?)",
+                        (issue_key, reference, canonical_issue, sender_id, sender_generation, target_id,
+                         target_generation, recipients[0]["recipient"], hashlib.sha256(comment_url.encode()).hexdigest(),
+                         str(comment_id), comment_url, now, now))
+                    self.db.execute("INSERT INTO outbox(id,event_type,payload,created,target_supervisor_id,target_generation,target_recipient) "
+                        "VALUES(?, 'supervisor.comment_notification', ?, ?, ?, ?, ?)",
+                        (outbox_id, payload, now, target_id, target_generation, recipients[0]["recipient"]))
+                except sqlite3.IntegrityError:
+                    raise ValueError("comment reference already notified; do not replay") from None
+                self._audit("supervisor_comment_notification_queued", issue_key,
+                    {"reference": reference, "sender_id": sender_id, "sender_generation": sender_generation,
+                     "target_id": target_id, "target_generation": target_generation})
+                self.db.execute("COMMIT")
+                return {"state": "queued", "outbox_id": outbox_id, "comment_id": comment_id,
+                        "comment_url": comment_url, "target_id": target_id,
+                        "target_generation": target_generation, "provider_verified": False}
+            except Exception:
+                if self.db.in_transaction: self.db.execute("ROLLBACK")
+                raise
+
+    def supervisor_comment_handoff_status(self, sender_id: str, *, generation: int,
+                                          token: str, issue_url: str, reference: str) -> dict[str, Any]:
+        owner, repository, issue_number, issue_key = self._canonical_github_issue(issue_url)
+        sender = self._responsibility_auth(sender_id, token, generation)
+        row = self.db.execute("SELECT * FROM supervisor_comment_handoffs WHERE issue_key=? AND reference=? "
+                              "AND sender_id=? AND sender_generation=?",
+                              (issue_key, reference, sender_id, sender["generation"])).fetchone()
+        if not row:
+            raise ValueError("comment handoff not found for authenticated sender generation")
+        digest = hashlib.sha256(f"{issue_key}\0{reference}".encode()).hexdigest()
+        notification = self.db.execute("SELECT delivered,delivered_recipient,attempts FROM outbox WHERE id=?",
+                                       ("supervisor-comment:" + digest,)).fetchone()
+        return {"state": row["state"], "issue_url": row["issue_url"], "reference": row["reference"],
+                "sender_id": row["sender_id"], "sender_generation": row["sender_generation"],
+                "target_id": row["target_id"], "target_generation": row["target_generation"],
+                "comment_id": row["comment_id"], "comment_url": row["comment_url"],
+                "provider_verified": False,
+                "outbox_id": "supervisor-comment:" + digest if notification else None,
+                "smtp_accepted": bool(notification and notification["delivered"]),
+                "smtp_recipient": notification["delivered_recipient"] if notification else None,
+                "smtp_attempts": notification["attempts"] if notification else 0}
+
+    def supervisor_notification_inbox(self, supervisor_id: str, *, generation: int,
+                                      token: str, limit: int = 100, offset: int = 0) -> dict[str, Any]:
+        """Inspect durable worker and comment notifications for one authenticated generation."""
+        if (type(limit) is not int or not 1 <= limit <= 1000
+                or type(offset) is not int or not 0 <= offset <= 1_000_000):
+            raise ValueError("inbox limit or offset is outside its bound")
+        sql = """
+          SELECT * FROM (
+            SELECT o.id AS outbox_id,o.event_type,o.created,o.delivered,o.delivered_recipient,o.attempts,o.target_recipient,
+                   e.id AS worker_event_id,e.task_id,e.kind AS callback_kind,e.received AS event_received,
+                   t.status AS task_status,NULL AS comment_payload
+            FROM outbox o JOIN events e ON o.id='worker:'||e.id
+              JOIN tasks t ON t.id=e.task_id
+            WHERE o.event_type IN ('worker.escalation','worker.supervisor_decision')
+              AND t.supervisor_id=? AND t.supervisor_generation=?
+            UNION ALL
+            SELECT o.id AS outbox_id,o.event_type,o.created,o.delivered,o.delivered_recipient,o.attempts,o.target_recipient,
+                   NULL AS worker_event_id,NULL AS task_id,NULL AS callback_kind,NULL AS event_received,
+                   NULL AS task_status,o.payload AS comment_payload
+            FROM outbox o
+            WHERE o.event_type='supervisor.comment_notification'
+              AND o.target_supervisor_id=? AND o.target_generation=?
+          ) ORDER BY created,outbox_id LIMIT ? OFFSET ?
+        """
+        with self._lock:
+            self.db.execute("BEGIN")
+            try:
+                self._responsibility_auth(supervisor_id, token, generation)
+                rows = self.db.execute(sql, (supervisor_id,generation,supervisor_id,generation,
+                    limit+1,offset)).fetchall()
+                more = len(rows) > limit
+                rows = rows[:limit]
+                notifications=[]
+                seen=set()
+                for row in rows:
+                    if row["outbox_id"] in seen:
+                        continue
+                    seen.add(row["outbox_id"])
+                    item={"outbox_id":row["outbox_id"],"event_type":row["event_type"],
+                        "created":row["created"],"delivery_state":"smtp_accepted" if row["delivered"] is not None else "pending",
+                        "smtp_accepted_at":row["delivered"],"delivered_recipient":row["delivered_recipient"],
+                        "delivery_attempts":row["attempts"],"task_authority":False,
+                        "processing_confirmed":False}
+                    if row["event_type"] in ("worker.escalation","worker.supervisor_decision"):
+                        item.update({"notification_kind":"worker","event_id":row["worker_event_id"],
+                            "task_id":row["task_id"],"callback_kind":row["callback_kind"],
+                            "task_status":row["task_status"],"event_received":row["event_received"]})
+                    else:
+                        item["notification_kind"]="comment"
+                        try:
+                            payload=json.loads(row["comment_payload"])
+                            _,_,_,issue_key=self._canonical_github_issue(payload["issue_url"])
+                            self._canonical_github_comment(payload["issue_url"],payload["comment_url"])
+                            if (not isinstance(payload.get("reference"),str)
+                                    or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,99}",payload["reference"])):
+                                raise ValueError
+                            handoff=self.db.execute("SELECT recipient FROM supervisor_comment_handoffs "
+                                "WHERE issue_key=? AND reference=? AND target_id=? AND target_generation=?",
+                                (issue_key,payload["reference"],supervisor_id,generation)).fetchone()
+                            if (not handoff or handoff["recipient"] != row["target_recipient"]
+                                    or (row["delivered"] is not None
+                                        and row["delivered_recipient"] != handoff["recipient"])):
+                                raise ValueError
+                            item.update({"issue_url":payload["issue_url"],"comment_url":payload["comment_url"],
+                                "reference":payload["reference"],"bound_recipient":handoff["recipient"],
+                                "provider_verified":False})
+                        except Exception:
+                            item.update({"pointer_valid_shape":False,"provider_verified":False})
+                    notifications.append(item)
+                self.db.execute("COMMIT")
+                return {"supervisor_id":supervisor_id,"generation":generation,
+                    "notifications":notifications,"offset":offset,"limit":limit,"has_more":more,
+                    "inspection_only":True,"processing_confirmed":False,"task_authority":False}
+            except Exception:
+                if self.db.in_transaction: self.db.execute("ROLLBACK")
+                raise
 
     def route_supervisor_event(self, supervisor_id: str, event_id: str, *, issued: int, signature: str, token: str):
         """Authenticate a supervisor, then resolve only matching authoritative event data."""
