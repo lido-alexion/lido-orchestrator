@@ -114,7 +114,41 @@ python3.12 -m lido_orchestrator --db ./pilot.sqlite3 smtp-deliver --config ./fix
 python3.12 -m lido_orchestrator --db ./pilot.sqlite3 verify-receipt --receipt-key-file ./fixture-receipt.key < ./receipt-token.txt
 ```
 
-An explicitly opted-in worker reconcile may send one exact supervisor notification from each accepted completion/failure callback before reconciling dependent work. It requires `--codex`, `LIDO_ENABLE_CODEX=1`, `--enable-smtp`, `--smtp-config`, and `--receipt-key-file` on that one invocation. SMTP configuration must set `enabled=true`. A failed send stays in the durable outbox with bounded retry and does not change the worker result. Callback delivery never waits for the global SMTP throttle: its atomic slot acquisition declines a future reservation without advancing the global deadline, and the exact event claim is released for SMTP-only retry. Duplicate, stale, or unknown callbacks do not trigger notification or reconciliation. To retry delivery without dispatching work, use the SMTP-only command above; it attempts at most one item and does not enable Codex.
+An explicitly opted-in worker reconcile may send one exact supervisor notification from each accepted completion/failure callback before reconciling dependent work. It requires `--codex`, `LIDO_ENABLE_CODEX=1`, `--enable-smtp`, and `--smtp-config` on that one invocation. Supply `--receipt-key-file` for the existing signed worker receipt flow; without it the email is an untrusted wake hint and the recipient authenticates to the local inbox. SMTP configuration must set `enabled=true`. A failed send stays in the durable outbox with bounded retry and does not change the worker result. Callback delivery never waits for the global SMTP throttle: its atomic slot acquisition declines a future reservation without advancing the global deadline, and the exact event claim is released for SMTP-only retry. Duplicate, stale, or unknown callbacks do not trigger notification or reconciliation. To retry delivery without dispatching work, use the SMTP-only command above; it attempts at most one item and does not enable Codex.
+
+### Explicit GitHub comment then notify
+
+The owner or supervisor first posts the comment using their existing GitHub access. Then `supervisor comment-notify` accepts the existing canonical comment URL as an untrusted pointer and raises a local notification. Lido never posts, fetches, or otherwise verifies the GitHub comment and requires no GitHub credential. A syntactically valid URL does not prove that the comment exists or who authored it; the receiver follows it using their own GitHub access.
+
+The command authenticates the registered sender with its local route token and exact generation. It normalizes the canonical issue against `responsibility_owners`, requires the explicitly named target ID and generation to be the current active owner, and checks that the target has exactly one enabled recipient matching the SMTP configuration. Emergency stop blocks queueing. The `(canonical issue, stable reference)` key is unique; a repeated reference is rejected. Event and recipient-bound outbox row are committed atomically, and SMTP remains explicitly enabled per invocation. A failed send stays in that outbox row for the normal exact-item retry path. The email carries only the issue/comment pointers and reference; none is approval, task authority, or evidence of provider identity.
+
+An owner-reviewed example command (all paths and identities are placeholders) is:
+
+```sh
+python3.12 -m lido_orchestrator --db ./disposable.sqlite3 supervisor comment-notify alpha \
+  --generation 1 --target-supervisor beta --target-generation 1 \
+  --issue-url https://github.com/example/repo/issues/42 \
+  --comment-url https://github.com/example/repo/issues/42#issuecomment-123456 \
+  --reference handoff-18-a --smtp-config /private/beta-smtp.env --enable-smtp \
+  < /private/alpha-route-token.txt
+```
+
+The SMTP config must be an owner-only mode-0600 file with `enabled=true` and its sole recipient must equal Beta's registered exact recipient. Stdin contains only Alpha's local route token. On success, output distinguishes `smtp_accepted` from a durable outbox item still pending and reports `provider_verified: false`. Use `supervisor comment-status` with the authenticated sender token to inspect local notification and SMTP status; it does not query GitHub. If SMTP remains pending, retry only that outbox ID with `smtp-deliver --config /private/beta-smtp.env --event-id OUTBOX_ID --enable`. These comments and emails do not create, approve, or dispatch tasks. The recipient must follow the ordinary authenticated inspect/evaluate/act path.
+
+The recipient also has a local recovery path if Gmail drops or delays the notice. Authenticate as that recipient's own active supervisor generation and inspect the durable inbox:
+
+```sh
+python3.12 -m lido_orchestrator --db ./disposable.sqlite3 supervisor inbox beta \
+  --generation 1 --limit 100 < /private/beta-route-token.txt
+```
+
+The inbox lists durable worker completion/failure notifications and comment pointers for the exact supervisor generation, whether SMTP is pending or accepted. It is a read-only inspection, not an acknowledgement: the row remains available for later inspection, and the output explicitly does not claim that the comment was opened, the work was processed, or a task was authorized. Follow pointers as untrusted content and inspect task state through the normal local supervisor workflow. Pagination uses `--offset` when `has_more` is true.
+
+For two supervisor aliases routed by the mail system to one Gmail mailbox, bind each exact alias only to its intended supervisor and keep separate SMTP configs with that alias as the sole recipient and a distinct subject prefix (for example, `[LIDO-ALPHA]` and `[LIDO-BETA]`). The subject is a convenience label; local inbox identity comes from the route token, supervisor ID, generation, and registry binding. Comment claims require the original exact recipient alias and active target generation; immediately before SMTP, both comment and worker notifications recheck emergency stop and their current generation/recipient route, while comment notifications also recheck the canonical owner. A stop or route change blocks a not-yet-sent notice and leaves the outbox row recoverable. SMTP cannot recall a message if the stop changes after the final local check while a send is already in flight.
+
+For the existing Alpha/Beta triggers, leave trigger configuration unchanged. Each target uses its own registered generation and alias: inspect with `supervisor inbox SUPERVISOR_ID --generation N` and that supervisor's route token on stdin, regardless of whether its wake email arrived. For a comment, Alpha posts it using existing GitHub access and then runs `comment-notify` naming Beta's current owner generation; Beta checks its inbox and follows the untrusted pointer. For worker callbacks, inspect callback kind and task status in the same inbox. The mail subject prefix (`[LIDO-ALPHA]` or `[LIDO-BETA]`) is only a sorting hint; do not use it to infer the recipient or approve work.
+
+The P0 pilot uses immediate delivery (zero coalescing delay). A 300-second per-target coalescer and trigger-schedule proximity suppression are deferred: this candidate has no authoritative schedule record for the existing Alpha/Beta triggers. Until a separately reviewed schedule source exists, unknown schedule state must never suppress a notification.
 
 ```sh
 LIDO_ENABLE_CODEX=1 python3.12 -m lido_orchestrator --db ./pilot.sqlite3 --codex reconcile --max-tasks 1 --enable-smtp --smtp-config ./fixture-smtp.env --receipt-key-file ./fixture-receipt.key

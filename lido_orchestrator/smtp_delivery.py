@@ -178,6 +178,42 @@ def _unb64(value: str) -> bytes:
     return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
 
 
+def send_smtp_message(config: SMTPConfig, msg: EmailMessage, *, smtp_factory=None, smtp_ssl_factory=None) -> None:
+    """Send one prepared message using the configured verified TLS mode.
+
+    This is a transport primitive only: successful return means the SMTP server
+    accepted the message, not that a mailbox received or authenticated it.
+    """
+    smtp_factory = smtp_factory or smtplib.SMTP
+    smtp_ssl_factory = smtp_ssl_factory or smtplib.SMTP_SSL
+    try:
+        if config.security == "smtps":
+            with smtp_ssl_factory(config.host, config.port, timeout=config.timeout,
+                                  context=ssl.create_default_context()) as smtp:
+                smtp.ehlo()
+                _authenticate_and_send(config, smtp, msg)
+        elif config.security == "starttls":
+            with smtp_factory(config.host, config.port, timeout=config.timeout) as smtp:
+                smtp.ehlo()
+                smtp.starttls(context=ssl.create_default_context())
+                smtp.ehlo()
+                _authenticate_and_send(config, smtp, msg)
+        else:
+            raise RuntimeError("unsupported SMTP security mode")
+    except Exception:
+        # Never include server, account, message, or credential data in errors/logs.
+        raise RuntimeError("SMTP delivery failed") from None
+
+
+def _authenticate_and_send(config: SMTPConfig, smtp, msg: EmailMessage) -> None:
+    smtp.login(config.username, config.password)
+    refused = smtp.send_message(msg, from_addr=config.sender, to_addrs=list(config.recipients))
+    if refused is None:
+        refused = {}
+    if not isinstance(refused, dict) or refused:
+        raise RuntimeError("SMTP delivery failed")
+
+
 class SMTPOutboxAdapter:
     def __init__(self, engine, config: SMTPConfig, *, clock=time.time, monotonic=time.monotonic, smtp_factory=None, smtp_ssl_factory=None):
         self.engine, self.config, self.clock = engine, config, clock
@@ -189,7 +225,7 @@ class SMTPOutboxAdapter:
             return 0
         items = self.engine.claim_outbox(owner="smtp-adapter", limit=1,
             lease_seconds=min(5000, max(60, int(self.config.timeout * 8 + self.config.min_interval + 10))),
-            event_types=("worker.escalation", "worker.supervisor_decision"), recipient=self.config.recipients[0],
+            event_types=("worker.escalation", "worker.supervisor_decision", "supervisor.comment_notification"), recipient=self.config.recipients[0],
             event_id=event_id)
         if not items: return 0
         item = items[0]
@@ -210,7 +246,8 @@ class SMTPOutboxAdapter:
             # slot serializes independent processes sharing this database.
             try:
                 self._send(item)
-                self.engine.acknowledge_outbox(item["id"], actor="smtp-adapter", claim_token=item["lease_token"])
+                self.engine.acknowledge_outbox(item["id"], actor="smtp-adapter", claim_token=item["lease_token"],
+                                               recipient=self.config.recipients[0])
                 return 1
             except Exception:
                 try: self.engine.retry_outbox(item["id"], claim_token=item["lease_token"], error="SMTP delivery failed")
@@ -223,41 +260,35 @@ class SMTPOutboxAdapter:
         event_id = item["id"]
         if len(self.config.recipients) != 1:
             raise RuntimeError("SMTP bridge delivery requires exactly one target recipient")
-        if item.get("event_type") not in ("worker.escalation", "worker.supervisor_decision") or not self.engine.supervisor_outbox_eligible(event_id, self.config.recipients[0], item.get("event_type")):
+        event_type = item.get("event_type")
+        if event_type not in ("worker.escalation", "worker.supervisor_decision", "supervisor.comment_notification") or not self.engine.supervisor_outbox_eligible(event_id, self.config.recipients[0], event_type):
             raise RuntimeError("SMTP event is not eligible for this active supervisor recipient")
-        receipt = make_receipt(event_id.removeprefix("worker:"), item["event_type"], self.config.receipt_key,
-                               recipient=self.config.recipients[0], now=int(self.clock()))
         msg = EmailMessage()
         msg["From"], msg["To"] = self.config.sender, ", ".join(self.config.recipients)
-        msg["Subject"] = f"{self.config.subject_prefix} {item['event_type']}"
+        msg["Subject"] = f"{self.config.subject_prefix} {event_type}"
         msg["Message-ID"] = f"<{hashlib.sha256(event_id.encode()).hexdigest()}@lido.local>"
         msg["Date"] = formatdate(self.clock(), usegmt=True)
-        msg.set_content(f"A supervisor review is available.\nEvent identifier: {event_id}\nReceipt: {receipt}\n")
-        try:
-            if self.config.security == "smtps":
-                # Implicit TLS starts before the SMTP greeting or any SMTP data.
-                with self.smtp_ssl_factory(self.config.host, self.config.port,
-                                           timeout=self.config.timeout,
-                                           context=ssl.create_default_context()) as smtp:
-                    smtp.ehlo()
-                    self._authenticate_and_send(smtp, msg)
-            elif self.config.security == "starttls":
-                with self.smtp_factory(self.config.host, self.config.port, timeout=self.config.timeout) as smtp:
-                    smtp.ehlo()
-                    smtp.starttls(context=ssl.create_default_context())
-                    smtp.ehlo()
-                    self._authenticate_and_send(smtp, msg)
-            else:
-                # SMTPConfig is public and may be constructed without parse_config.
-                # Reject unsupported modes instead of silently choosing STARTTLS.
-                raise RuntimeError("unsupported SMTP security mode")
-        except Exception:
-            # Never include server, account, message, or credential data in errors/logs.
-            raise RuntimeError("SMTP delivery failed") from None
-
-    def _authenticate_and_send(self, smtp, msg: EmailMessage) -> None:
-        smtp.login(self.config.username, self.config.password)
-        refused = smtp.send_message(msg, from_addr=self.config.sender, to_addrs=list(self.config.recipients))
-        if refused is None: refused = {}
-        if not isinstance(refused, dict) or set(refused) or len(refused) != 0:
-            raise RuntimeError("SMTP delivery failed")
+        if event_type == "supervisor.comment_notification":
+            try:
+                payload = json.loads(item["payload"])
+                if (not isinstance(payload, dict) or payload.get("target_id") != item.get("target_supervisor_id")
+                        or payload.get("target_generation") != item.get("target_generation")
+                        or not isinstance(payload.get("reference"), str)
+                        or not isinstance(payload.get("issue_url"), str)
+                        or not isinstance(payload.get("comment_url"), str)):
+                    raise ValueError
+            except Exception:
+                raise RuntimeError("SMTP event payload is invalid") from None
+            msg.set_content("Untrusted wake hint only; this does not approve or authorize work.\n"
+                "Use the ordinary authenticated supervisor inspect/evaluate/act path.\n"
+                f"Issue: {payload['issue_url']}\nComment: {payload['comment_url']}\n"
+                f"Handoff reference: {payload['reference']}\n")
+        else:
+            body = f"A supervisor review is available.\nEvent identifier: {event_id}\n"
+            if self.config.receipt_key:
+                receipt = make_receipt(event_id.removeprefix("worker:"), event_type, self.config.receipt_key,
+                                       recipient=self.config.recipients[0], now=int(self.clock()))
+                body += f"Receipt: {receipt}\n"
+            msg.set_content(body)
+        send_smtp_message(self.config, msg, smtp_factory=self.smtp_factory,
+                          smtp_ssl_factory=self.smtp_ssl_factory)

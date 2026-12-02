@@ -112,6 +112,9 @@ def main(argv=None):
     a=ss.add_parser("reap"); a.add_argument("--actor",required=True,help="trusted local management identity")
     a=ss.add_parser("route"); a.add_argument("supervisor_id"); a.add_argument("event_id"); a.add_argument("--issued",type=int,required=True); a.add_argument("--signature",required=True,help="hex HMAC over supervisor id, event id, authoritative type and issued time")
     a=ss.add_parser("receive",help="authenticate a scoped SMTP receipt for human review"); a.add_argument("supervisor_id"); a.add_argument("event_id"); a.add_argument("--recipient",required=True); a.add_argument("--receipt-key-file",required=True)
+    a=ss.add_parser("comment-notify",help="notify the exact issue owner about an already-posted GitHub comment"); a.add_argument("supervisor_id"); a.add_argument("--generation",type=int,required=True); a.add_argument("--target-supervisor",required=True); a.add_argument("--target-generation",type=int,required=True); a.add_argument("--issue-url",required=True); a.add_argument("--comment-url",required=True); a.add_argument("--reference",required=True); a.add_argument("--smtp-config",required=True); a.add_argument("--enable-smtp",action="store_true",required=True)
+    a=ss.add_parser("comment-status",help="read one comment handoff and SMTP acceptance state using the authenticated sender generation"); a.add_argument("supervisor_id"); a.add_argument("--generation",type=int,required=True); a.add_argument("--issue-url",required=True); a.add_argument("--reference",required=True)
+    a=ss.add_parser("inbox",help="inspect durable worker and comment notifications for this authenticated supervisor generation"); a.add_argument("supervisor_id"); a.add_argument("--generation",type=int,required=True); a.add_argument("--limit",type=int,default=100); a.add_argument("--offset",type=int,default=0)
     a=ss.add_parser("bind-recipient"); a.add_argument("supervisor_id"); a.add_argument("recipient"); a.add_argument("--actor",required=True)
     a=ss.add_parser("unbind-recipient"); a.add_argument("recipient"); a.add_argument("--actor",required=True)
     a=sub.add_parser("register-project"); a.add_argument("project_id"); a.add_argument("root"); a.add_argument("--writable",action="store_true")
@@ -125,7 +128,7 @@ def main(argv=None):
     a=sub.add_parser("claim-outbox"); a.add_argument("owner"); a.add_argument("--limit",type=int,default=20); a.add_argument("--lease-seconds",type=int,default=60)
     a=sub.add_parser("retry-outbox"); a.add_argument("event_id"); a.add_argument("claim_token"); a.add_argument("--error",default="delivery failed")
     a=sub.add_parser("ack-outbox"); a.add_argument("event_id"); a.add_argument("--actor",default="local-operator"); a.add_argument("--claim-token")
-    a=sub.add_parser("smtp-deliver"); a.add_argument("--config",required=True); a.add_argument("--receipt-key-file",required=True); a.add_argument("--enable",action="store_true",help="explicitly enable SMTP delivery for this invocation")
+    a=sub.add_parser("smtp-deliver"); a.add_argument("--config",required=True); a.add_argument("--receipt-key-file",help="optional local HMAC key for separately managed legacy receipts"); a.add_argument("--event-id",help="attempt only this exact durable outbox item"); a.add_argument("--enable",action="store_true",help="explicitly enable SMTP delivery for this invocation")
     a=sub.add_parser("verify-receipt"); a.add_argument("--receipt-key-file",required=True)
     a=sub.add_parser("reconcile"); a.add_argument("--max-tasks",type=int,default=20); a.add_argument("--smtp-config"); a.add_argument("--receipt-key-file"); a.add_argument("--enable-smtp",action="store_true",help="explicitly enable SMTP from worker callbacks during this invocation")
     a=sub.add_parser("serve"); a.add_argument("--interval",type=int,default=300); a.add_argument("--once",action="store_true"); a.add_argument("--max-tasks",type=int,default=20)
@@ -171,9 +174,10 @@ def main(argv=None):
         p.error("--codex also requires LIDO_ENABLE_CODEX=1")
     notifier = None
     if args.cmd == "reconcile" and args.enable_smtp:
-        if not args.smtp_config or not args.receipt_key_file: p.error("--enable-smtp requires --smtp-config and --receipt-key-file")
+        if not args.smtp_config: p.error("--enable-smtp requires --smtp-config")
         if not args.codex: p.error("event-triggered SMTP requires the explicitly enabled worker callback (--codex)")
-        config = replace(load_config(args.smtp_config), receipt_key=load_receipt_key(args.receipt_key_file))
+        config = load_config(args.smtp_config)
+        if args.receipt_key_file: config = replace(config, receipt_key=load_receipt_key(args.receipt_key_file))
         if not config.enabled: p.error("SMTP config must set enabled=true")
         notifier = SMTPOutboxAdapter  # Constructed once Engine is available.
     elif args.cmd == "reconcile" and (args.smtp_config or args.receipt_key_file):
@@ -195,7 +199,7 @@ def main(argv=None):
         notifier = notifier(engine, config)
     try:
         if args.cmd=="register-project": engine.register_project(args.project_id,args.root,read_only=not args.writable); out={"registered":args.project_id}
-        elif args.cmd=="info": out={"commands":["supervisor register|list|responsibilities|responsibility-backfill|responsibility|responsibility-batch|responsibility-history|responsibility-transfer|status|heartbeat|lifecycle|adopt|dispose|reap|unregister|route|receive|bind-recipient|unbind-recipient","release enqueue|claim|heartbeat|intent|evidence|resolve|synthetic|recover|hold|policy|event-source|poll|tick|drive|schedule|observe|live-observe|observe-schedule|capture|list|inspect|history|prioritize|suspend|resume|cancel|retry|metrics","register-project","submit","approve","status","reconcile","serve","smtp-deliver","verify-receipt","worker-resource-verify","worker-resource-authorize","worker-resource-cleanup","worker-resource-policy"],"defaults":{"dispatch":"disabled unless explicitly opted in","release_claim":"disabled unless --enable-shadow; local SQLite only","release_synthetic":"disabled unless --enable-shadow; deterministic local fixture only","release_poll":"disabled unless --enable-shadow and --fixture-only; caller-supplied JSON only; no fetcher","release_observe":"mocked GitHub REST GET fixture only; advisory; no network","release_live_observe":"disabled unless --enable-read-only-provider; operator token on stdin; bounded GET-only to api.github.com; advisory","release_observation_schedule":"disabled unless --enable-read-only-provider and --enable-shadow; supplied token on stdin; bounded 1..100 tick GET-only schedule at 300 seconds; restart-deduplicated advisory captures; no service","release_capture":"disabled unless --enable-shadow; sanitized local summary only","release_retry":"never-attempted cancelled items only","approval":"required","network_listener":False,"responsibility_claims":"atomic; CLI and Engine registration require declarations; complete admin-reviewed legacy backfill gates all new claims","worker_resource_cleanup":"dry-run; --execute required for explicit deletion","automatic_worker_cleanup":"disabled unless --automatic-worker-cleanup is set; process_free attempts only","supervisor_lease_stale_seconds":args.supervisor_stale_seconds,"supervisor_inactive_seconds":args.supervisor_inactive_seconds,"supervisor_orphan_seconds":args.supervisor_orphan_seconds}}
+        elif args.cmd=="info": out={"commands":["supervisor register|list|responsibilities|responsibility-backfill|responsibility|responsibility-batch|responsibility-history|responsibility-transfer|status|heartbeat|lifecycle|adopt|dispose|reap|unregister|route|receive|comment-notify|comment-status|inbox|bind-recipient|unbind-recipient","release enqueue|claim|heartbeat|intent|evidence|resolve|synthetic|recover|hold|policy|event-source|poll|tick|drive|schedule|observe|live-observe|observe-schedule|capture|list|inspect|history|prioritize|suspend|resume|cancel|retry|metrics","register-project","submit","approve","status","reconcile","serve","smtp-deliver","verify-receipt","worker-resource-verify","worker-resource-authorize","worker-resource-cleanup","worker-resource-policy"],"defaults":{"dispatch":"disabled unless explicitly opted in","release_claim":"disabled unless --enable-shadow; local SQLite only","release_synthetic":"disabled unless --enable-shadow; deterministic local fixture only","release_poll":"disabled unless --enable-shadow and --fixture-only; caller-supplied JSON only; no fetcher","release_observe":"mocked GitHub REST GET fixture only; advisory; no network","release_live_observe":"disabled unless --enable-read-only-provider; operator token on stdin; bounded GET-only to api.github.com; advisory","release_observation_schedule":"disabled unless --enable-read-only-provider and --enable-shadow; supplied token on stdin; bounded 1..100 tick GET-only schedule at 300 seconds; restart-deduplicated advisory captures; no service","release_capture":"disabled unless --enable-shadow; sanitized local summary only","release_retry":"never-attempted cancelled items only","approval":"required","network_listener":False,"responsibility_claims":"atomic; CLI and Engine registration require declarations; complete admin-reviewed legacy backfill gates all new claims","worker_resource_cleanup":"dry-run; --execute required for explicit deletion","automatic_worker_cleanup":"disabled unless --automatic-worker-cleanup is set; process_free attempts only","supervisor_lease_stale_seconds":args.supervisor_stale_seconds,"supervisor_inactive_seconds":args.supervisor_inactive_seconds,"supervisor_orphan_seconds":args.supervisor_orphan_seconds}}
         elif args.cmd=="release":
             coordinator=ReleaseCoordinator(engine.db, clock=engine.clock, enabled=getattr(args,"enable_shadow",False), supervisor_engine=engine,
                                            fallback_seconds=getattr(args,"fallback_seconds",300))
@@ -355,6 +359,41 @@ def main(argv=None):
                         issued=issued,signature=signature,token=route_token)
                 except Exception:
                     p.error("supervisor receipt rejected")
+            elif args.supervisor_cmd=="comment-notify":
+                try:
+                    if sys.stdin.isatty(): raise ValueError("local route token must come from private non-interactive stdin")
+                    smtp_config=load_config(args.smtp_config)
+                    route_token=sys.stdin.readline(1026).rstrip("\r\n")
+                    if not route_token or len(route_token)>1024 or sys.stdin.read(1):
+                        raise ValueError("provide exactly one bounded route-token line")
+                    queued=engine.raise_supervisor_comment_notification(args.supervisor_id,
+                        sender_generation=args.generation,token=route_token,
+                        target_id=args.target_supervisor,target_generation=args.target_generation,
+                        issue_url=args.issue_url,comment_url=args.comment_url,reference=args.reference,
+                        smtp_recipient=smtp_config.recipients[0],smtp_enabled=(args.enable_smtp and smtp_config.enabled))
+                    sent=SMTPOutboxAdapter(engine,smtp_config).deliver_once(event_id=queued["outbox_id"])
+                    queued["smtp_notification"]="smtp_accepted" if sent else "durable_outbox_pending"
+                    out=queued
+                except Exception:
+                    p.error("comment notification rejected; inspect local status and do not reuse an accepted reference")
+            elif args.supervisor_cmd=="comment-status":
+                token=sys.stdin.readline(1026).rstrip("\r\n")
+                if not token or len(token)>1024: p.error("comment handoff status rejected")
+                try:
+                    out=engine.supervisor_comment_handoff_status(args.supervisor_id,
+                        generation=args.generation,token=token,issue_url=args.issue_url,reference=args.reference)
+                except Exception:
+                    p.error("comment handoff status rejected")
+            elif args.supervisor_cmd=="inbox":
+                try:
+                    if sys.stdin.isatty(): raise ValueError("route token must come from private non-interactive stdin")
+                    token=sys.stdin.readline(1026).rstrip("\r\n")
+                    if not token or len(token)>1024 or sys.stdin.read(1):
+                        raise ValueError("provide exactly one bounded route-token line")
+                    out=engine.supervisor_notification_inbox(args.supervisor_id,
+                        generation=args.generation,token=token,limit=args.limit,offset=args.offset)
+                except Exception:
+                    p.error("authenticated supervisor inbox rejected")
             elif args.supervisor_cmd=="status": out=engine.supervisor_status(args.supervisor_id)
             elif args.supervisor_cmd=="unregister": engine.unregister_supervisor(args.supervisor_id,actor=args.actor); out={"revoked":args.supervisor_id}
             elif args.supervisor_cmd=="heartbeat":
@@ -386,8 +425,8 @@ def main(argv=None):
         elif args.cmd=="smtp-deliver":
             if not args.enable: p.error("SMTP delivery is disabled; pass --enable for an explicit invocation")
             config=load_config(args.config)
-            config=replace(config, receipt_key=load_receipt_key(args.receipt_key_file))
-            out={"sent":SMTPOutboxAdapter(engine,config).deliver_once()}
+            if args.receipt_key_file: config=replace(config, receipt_key=load_receipt_key(args.receipt_key_file))
+            out={"sent":SMTPOutboxAdapter(engine,config).deliver_once(event_id=args.event_id)}
         elif args.cmd=="verify-receipt":
             try:
                 token=sys.stdin.readline(1026)
