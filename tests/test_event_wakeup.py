@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 from lido_orchestrator.engine import Engine
 from lido_orchestrator.cli import _worker_event
-from lido_orchestrator.smtp_delivery import SMTPOutboxAdapter, parse_config, verify_receipt
+from lido_orchestrator.smtp_delivery import SMTPOutboxAdapter, make_receipt, parse_config, verify_receipt
 
 
 class EventWakeupIntegrationTests(unittest.TestCase):
@@ -251,7 +251,14 @@ min_interval=0
                 self.assertEqual(1, engine.db.execute("select count(*) from outbox where id='worker:wake-event'").fetchone()[0])
                 self.assertEqual(1, len(SMTP.sent))
                 body = SMTP.sent[0].get_content()
-                receipt_token = body.split("Receipt: ", 1)[1].strip()
+                self.assertIn("Event identifier: worker:wake-event", body)
+                self.assertNotIn("Receipt:", body)
+                self.assertNotIn(key.hex(), body)
+                # A separately managed local receipt fixture exercises the
+                # authenticated receive/replay path; SMTP carries no token.
+                receipt_token = make_receipt("wake-event", "worker.supervisor_decision", key,
+                    recipient="supervisor-a@example.invalid", now=int(now[0]))
+                self.assertNotIn(receipt_token, body)
                 receipt = verify_receipt(receipt_token, key, now=int(now[0]))
                 issued = int(now[0])
                 def sig(sid, token):

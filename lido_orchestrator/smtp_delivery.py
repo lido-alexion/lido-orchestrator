@@ -285,10 +285,6 @@ class SMTPOutboxAdapter:
                 f"Handoff reference: {payload['reference']}\n")
         else:
             body = f"A supervisor review is available.\nEvent identifier: {event_id}\n"
-            if self.config.receipt_key:
-                receipt = make_receipt(event_id.removeprefix("worker:"), event_type, self.config.receipt_key,
-                                       recipient=self.config.recipients[0], now=int(self.clock()))
-                body += f"Receipt: {receipt}\n"
             msg.set_content(body)
         send_smtp_message(self.config, msg, smtp_factory=self.smtp_factory,
                           smtp_ssl_factory=self.smtp_ssl_factory)

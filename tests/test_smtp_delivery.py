@@ -1,5 +1,6 @@
 import tempfile
 import os
+import time
 import unittest
 import io, json, contextlib, hashlib, threading
 from pathlib import Path
@@ -76,7 +77,13 @@ class SMTPDeliveryTests(unittest.TestCase):
         msg = FakeSMTP.instances[0].sent[0][0]
         self.assertEqual("<" + __import__("hashlib").sha256(item["id"].encode()).hexdigest() + "@lido.local>", msg["Message-ID"])
         self.assertEqual("worker:event-123", engine.acked)
-        self.assertIn("Receipt:", msg.get_content())
+        body = msg.get_content()
+        local_receipt = make_receipt("event-123", "worker.escalation", config.receipt_key,
+                                     recipient=config.recipients[0], now=1000)
+        self.assertIn("Event identifier: worker:event-123", body)
+        self.assertNotIn("Receipt:", body)
+        self.assertNotIn(local_receipt, body)
+        self.assertNotIn(config.receipt_key.hex(), body)
 
     def test_implicit_tls_uses_verified_ssl_transport_without_starttls(self):
         FakeSMTPS.instances.clear()
@@ -309,7 +316,7 @@ SMTP_SUBJECT_PREFIX=[LIDO-WAKE]
         self.assertEqual("worker:e1",engine.released_event)
         self.assertEqual("slot",engine.released_slot)
 
-    def test_cli_isolated_fixture_pilot_and_stdin_receipt(self):
+    def test_cli_isolated_fixture_pilot_and_local_stdin_receipt(self):
         from lido_orchestrator.cli import main
         with tempfile.TemporaryDirectory() as temp:
             db=Path(temp)/"pilot.sqlite3"
@@ -345,7 +352,13 @@ SMTP_SUBJECT_PREFIX=[LIDO-WAKE]
             msg=FakeSMTP.instances[0].sent[0][0]
             self.assertTrue(msg["Subject"].startswith("[LIDO-WAKE] "))
             self.assertEqual("<"+hashlib.sha256(b"worker:pilot-event").hexdigest()+"@lido.local>",msg["Message-ID"])
-            token=next(line.split(": ",1)[1] for line in msg.get_content().splitlines() if line.startswith("Receipt:"))
+            body=msg.get_content()
+            self.assertIn("Event identifier: worker:pilot-event",body)
+            self.assertNotIn("Receipt:",body)
+            self.assertNotIn(KEY,body)
+            token=make_receipt("pilot-event","worker.escalation",bytes.fromhex(KEY),
+                               recipient="supervisor@example.invalid",now=int(time.time()))
+            self.assertNotIn(token,body)
             out=io.StringIO()
             with patch("sys.stdin",io.StringIO(token+"\n")), contextlib.redirect_stdout(out):
                 main(["--db",str(db),"verify-receipt","--receipt-key-file",str(keyfile)])
