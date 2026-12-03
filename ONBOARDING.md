@@ -110,11 +110,11 @@ SMTP is a central outbound notification adapter configured per invocation. It su
 The SMTP-only delivery invocation is:
 
 ```sh
-python3.12 -m lido_orchestrator --db ./pilot.sqlite3 smtp-deliver --config ./fixture-smtp.env --receipt-key-file ./fixture-receipt.key --enable
+python3.12 -m lido_orchestrator --db ./pilot.sqlite3 smtp-deliver --config ./fixture-smtp.env --enable
 python3.12 -m lido_orchestrator --db ./pilot.sqlite3 verify-receipt --receipt-key-file ./fixture-receipt.key < ./receipt-token.txt
 ```
 
-An explicitly opted-in worker reconcile may send one exact supervisor notification from each accepted completion/failure callback before reconciling dependent work. It requires `--codex`, `LIDO_ENABLE_CODEX=1`, `--enable-smtp`, and `--smtp-config` on that one invocation. Supply `--receipt-key-file` for the existing signed worker receipt flow; without it the email is an untrusted wake hint and the recipient authenticates to the local inbox. SMTP configuration must set `enabled=true`. A failed send stays in the durable outbox with bounded retry and does not change the worker result. Callback delivery never waits for the global SMTP throttle: its atomic slot acquisition declines a future reservation without advancing the global deadline, and the exact event claim is released for SMTP-only retry. Duplicate, stale, or unknown callbacks do not trigger notification or reconciliation. To retry delivery without dispatching work, use the SMTP-only command above; it attempts at most one item and does not enable Codex.
+An explicitly opted-in worker reconcile may send one exact supervisor notification from each accepted completion/failure callback before reconciling dependent work. It requires `--codex`, `LIDO_ENABLE_CODEX=1`, `--enable-smtp`, and `--smtp-config` on that one invocation. Worker email contains only an event identifier, never a signed receipt token or key; the recipient authenticates to the local inbox. SMTP configuration must set `enabled=true`. A failed send stays in the durable outbox with bounded retry and does not change the worker result. Callback delivery never waits for the global SMTP throttle: its atomic slot acquisition declines a future reservation without advancing the global deadline, and the exact event claim is released for SMTP-only retry. Duplicate, stale, or unknown callbacks do not trigger notification or reconciliation. To retry delivery without dispatching work, use the SMTP-only command above; it attempts at most one item and does not enable Codex.
 
 ### Explicit GitHub comment then notify
 
@@ -151,7 +151,7 @@ For the existing Alpha/Beta triggers, leave trigger configuration unchanged. Eac
 The P0 pilot uses immediate delivery (zero coalescing delay). A 300-second per-target coalescer and trigger-schedule proximity suppression are deferred: this candidate has no authoritative schedule record for the existing Alpha/Beta triggers. Until a separately reviewed schedule source exists, unknown schedule state must never suppress a notification.
 
 ```sh
-LIDO_ENABLE_CODEX=1 python3.12 -m lido_orchestrator --db ./pilot.sqlite3 --codex reconcile --max-tasks 1 --enable-smtp --smtp-config ./fixture-smtp.env --receipt-key-file ./fixture-receipt.key
+LIDO_ENABLE_CODEX=1 python3.12 -m lido_orchestrator --db ./pilot.sqlite3 --codex reconcile --max-tasks 1 --enable-smtp --smtp-config ./fixture-smtp.env
 ```
 
 To authenticate a returned receipt for human review, pass the current route token and the receipt token on separate stdin lines, in that order:
