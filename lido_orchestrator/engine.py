@@ -12,7 +12,7 @@ import re
 from urllib.parse import unquote, urlsplit
 from pathlib import Path
 from typing import Any, Protocol
-from . import resource_cleanup
+from . import execution_lease, resource_cleanup, supervisor_memory
 
 
 class WorkerAdapter(Protocol):
@@ -73,6 +73,10 @@ class Engine:
         self.db.execute("PRAGMA busy_timeout=30000")
         self._schema()
         resource_cleanup.initialize(self)
+        # Epic 19 is additive and initializes only after the existing engine
+        # and resource-cleanup migrations have completed.
+        execution_lease.initialize(self.db)
+        supervisor_memory.initialize(self.db)
 
     def close(self): self.db.close()
 
