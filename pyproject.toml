@@ -10,6 +10,7 @@ requires-python = ">=3.12"
 
 [project.scripts]
 lido = "lido_orchestrator.cli:main"
+lido-memory = "lido_orchestrator.supervisor_memory_cli:main"
 
 [tool.setuptools.packages.find]
 include = ["lido_orchestrator*"]
