@@ -101,7 +101,7 @@ The route is an authenticated receipt for human review only. It neither acknowle
 
 Manual `lido reconcile` and an operator-configured hourly scheduler invoking the same command use the same database and engine reconciliation/authorization paths. This package does not provide the external scheduler or wake the external supervisor. A future native event-specific wake must use those same paths; it is not implemented. Any wake only prompts inspection of an authoritative event; it does not approve work, create a task, bypass the emergency stop, grant write authority, or dispatch. Existing approval, project policy, workflow budgets, lease fencing, and fail-closed ambiguity rules continue to apply.
 
-A native mail adapter must bind the exact configured recipient to exactly one active supervisor, verify a short-lived receipt against the authoritative local event/outbox, deduplicate the event, and call the scoped route operation. SMTP outbound claims are limited to supervisor-notifiable events owned by the exact active supervisor generation bound to the configured recipient; unscoped work and another supervisor's events are not sent. Missing state, stale or invalid receipts, recipient mismatch, wrong project, replay, or revoked identity must fail closed to manual review. Mail text is untrusted data and is never authorization. A mailbox or subject filter can select candidate messages only; it cannot authenticate a supervisor. Native provider integration is not implemented. Same-chat wake and provider filter behavior must be tested in an isolated target account; do not claim support based on a filter match.
+A native mail adapter must treat message fields as an untrusted event-ID hint and bind the exact recipient to exactly one active supervisor. The local `supervisor consume` operation validates the authoritative delivered worker event/outbox, current attempt, active generation, and exact recipient binding in one SQLite transaction, then records a durable one-use route/consumption fence. It fails closed on missing/stale state, recipient mismatch, wrong project/generation, replay, or revoked identity. This authenticates the registered local route token and local database state; it does not cryptographically authenticate a provider account or chat. SMTP outbound claims remain limited to supervisor-notifiable events owned by the exact active supervisor generation bound to the configured recipient. Mail text is never authorization. A mailbox or subject filter can select candidate messages only; it cannot authenticate a supervisor. Native provider integration is not implemented. Same-chat wake and provider filter behavior must be tested in an isolated target account; do not claim support based on a filter match.
 
 ## SMTP and pilot
 
@@ -150,6 +150,8 @@ For the existing Alpha/Beta triggers, leave trigger configuration unchanged. Eac
 
 The P0 pilot uses immediate delivery (zero coalescing delay). A 300-second per-target coalescer and trigger-schedule proximity suppression are deferred: this candidate has no authoritative schedule record for the existing Alpha/Beta triggers. Until a separately reviewed schedule source exists, unknown schedule state must never suppress a notification.
 
+For the narrow local processing evidence procedure, see [EPIC18_PROCESSING_EVIDENCE.md](EPIC18_PROCESSING_EVIDENCE.md). `supervisor consume` records receipt only. `supervisor confirm-processing` records a completed outcome only after atomically rechecking the exact consumed event, active generation and recipient, a same-generation child task with a separate approval audit, and one unique current terminal success callback. It does not approve or dispatch. Approval actor strings are audit labels, not authenticated identities, and are not echoed. Inbox marks only the original event with a durable linked outcome as `processing_confirmed`; the successor's own receipt remains distinct.
+
 ```sh
 LIDO_ENABLE_CODEX=1 python3.12 -m lido_orchestrator --db ./pilot.sqlite3 --codex reconcile --max-tasks 1 --enable-smtp --smtp-config ./fixture-smtp.env
 ```
@@ -161,6 +163,15 @@ python3.12 -m lido_orchestrator --db ./state.sqlite3 supervisor receive sup-demo
 ```
 
 The command checks the exact recipient binding, authoritative event and type, current supervisor generation, HMAC, receipt freshness, and replay fences atomically. It reads both tokens from stdin and prints only the accepted event/task record. A routed receipt does not approve work or dispatch a task. This is a local SMTP/receipt path only; provider event discovery and same-chat wake remain unsupported pending an independently verified provider pilot.
+
+For a local worker-event wake hint when no signed receipt is returned, the trusted-local operator may use the authenticated one-use consumer. The event ID is a lookup hint only; supervisor ID, generation, and exact recipient are supplied explicitly and the current route token is read from protected stdin:
+
+```sh
+python3.12 -m lido_orchestrator --db ./pilot.sqlite3 supervisor consume sup-demo EVENT_ID \
+  --generation 1 --recipient supervisor@example.invalid < /private/sup-demo.token
+```
+
+`consume` accepts only an exact currently bound recipient and a delivered `worker:` outbox row whose callback attempt and terminal task state still match. Its freshness limit is 900 seconds. It emits sanitized event/task/attempt metadata without the worker payload or route token. The existing `consumed_receipt_events` uniqueness fence is shared with signed `receive`, so only one path can consume an event. This is a local caller receipt, not proof that a provider or person received or processed it; it does not approve or dispatch work. Use a fixed operator-reviewed invocation; do not let untrusted message content choose the database, supervisor, generation, or recipient.
 
 For an isolated pilot, use a new temporary SQLite database, fixture-only config/key, and a fake SMTP transport. Run `python3.12 -m unittest discover -s tests -v`; the CLI pilot test uses a mocked SMTP client. Never use real credentials, mail, service state, production dispatch, or existing supervisor registrations in candidate verification. See [PROTOCOL.md](PROTOCOL.md) and [SECURITY.md](SECURITY.md).
 

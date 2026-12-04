@@ -154,6 +154,12 @@ class Engine:
           entity_id TEXT, details TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS consumed_receipts(token_id TEXT PRIMARY KEY, event_id TEXT NOT NULL, consumed REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS consumed_receipt_events(event_id TEXT PRIMARY KEY, consumed REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS supervisor_event_processing(
+          event_id TEXT PRIMARY KEY REFERENCES events(id), supervisor_id TEXT NOT NULL REFERENCES supervisors(id),
+          generation INTEGER NOT NULL, recipient TEXT NOT NULL, successor_task_id TEXT NOT NULL REFERENCES tasks(id),
+          callback_event_id TEXT NOT NULL UNIQUE REFERENCES events(id), attempt INTEGER NOT NULL,
+          approver TEXT NOT NULL, approved_at REAL NOT NULL, outcome TEXT NOT NULL CHECK(outcome='completed'),
+          recorded REAL NOT NULL, UNIQUE(successor_task_id,attempt));
         CREATE TABLE IF NOT EXISTS smtp_delivery_slot(id INTEGER PRIMARY KEY CHECK(id=1), token TEXT, lease_until REAL, next_allowed REAL NOT NULL DEFAULT 0);
         INSERT OR IGNORE INTO smtp_delivery_slot(id,token,lease_until,next_allowed) VALUES(1,NULL,NULL,0);
         CREATE TABLE IF NOT EXISTS control(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -1071,9 +1077,16 @@ class Engine:
                         "delivery_attempts":row["attempts"],"task_authority":False,
                         "processing_confirmed":False}
                     if row["event_type"] in ("worker.escalation","worker.supervisor_decision"):
+                        processing = self.db.execute(
+                            "SELECT successor_task_id,callback_event_id,attempt,outcome,recorded "
+                            "FROM supervisor_event_processing WHERE event_id=? AND supervisor_id=? AND generation=?",
+                            (row["worker_event_id"], supervisor_id, generation)).fetchone()
                         item.update({"notification_kind":"worker","event_id":row["worker_event_id"],
                             "task_id":row["task_id"],"callback_kind":row["callback_kind"],
-                            "task_status":row["task_status"],"event_received":row["event_received"]})
+                            "task_status":row["task_status"],"event_received":row["event_received"],
+                            "processing_confirmed":bool(processing)})
+                        if processing:
+                            item["processing_outcome"] = dict(processing)
                     else:
                         item["notification_kind"]="comment"
                         try:
@@ -1102,6 +1115,260 @@ class Engine:
                     "inspection_only":True,"processing_confirmed":False,"task_authority":False}
             except Exception:
                 if self.db.in_transaction: self.db.execute("ROLLBACK")
+                raise
+
+    def consume_supervisor_worker_event(self, supervisor_id: str, event_id: str, *,
+                                        generation: int, recipient: str, token: str,
+                                        max_event_age: int = 900) -> dict[str, Any]:
+        """Authenticate and consume one delivered worker event for local review.
+
+        The event ID is only a lookup hint. Identity, generation, recipient,
+        delivery, and callback attempt are resolved and fenced from SQLite in
+        one immediate transaction. This records local consumption only; it does
+        not attest a provider/chat identity or authorize task work.
+        """
+        if (not isinstance(supervisor_id, str) or not supervisor_id
+                or not isinstance(event_id, str) or not event_id or len(event_id) > 193
+                or not isinstance(recipient, str) or not recipient or len(recipient) > 254
+                or type(generation) is not int or generation < 1
+                or not isinstance(token, str) or not 32 <= len(token) <= 1024
+                or type(max_event_age) is not int or not 1 <= max_event_age <= 3600):
+            raise ValueError("invalid worker event consumption binding")
+        import hashlib, hmac
+        with self._lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                now = self.clock()
+                sup = self.db.execute("SELECT * FROM supervisors WHERE id=?", (supervisor_id,)).fetchone()
+                if (not sup or sup["revoked"] is not None or sup["generation"] != generation
+                        or not hmac.compare_digest(sup["token_hash"], hashlib.sha256(token.encode()).hexdigest())
+                        or not self._supervisor_is_live(sup, now)):
+                    raise ValueError("authenticated supervisor generation is not active")
+                binding = self.db.execute(
+                    "SELECT supervisor_id FROM supervisor_recipients WHERE recipient=? AND enabled=1",
+                    (recipient,)).fetchone()
+                if not binding or binding["supervisor_id"] != supervisor_id:
+                    raise ValueError("recipient is not the exact active supervisor binding")
+                row = self.db.execute("""
+                    SELECT e.id,e.task_id,e.kind,e.payload,e.received,
+                           o.id AS outbox_id,o.event_type,o.delivered,o.delivered_recipient,
+                           o.target_recipient,o.attempts AS delivery_attempts,
+                           t.project_id,t.status AS task_status,t.attempts AS task_attempts,
+                           t.supervisor_id,t.supervisor_generation
+                    FROM events e
+                    JOIN outbox o ON o.id='worker:'||e.id
+                    JOIN tasks t ON t.id=e.task_id
+                    WHERE e.id=?
+                """, (event_id,)).fetchone()
+                if (not row or row["project_id"] != sup["project_id"]
+                        or row["supervisor_id"] != supervisor_id
+                        or row["supervisor_generation"] != generation
+                        or row["outbox_id"] != "worker:" + event_id):
+                    raise ValueError("worker event does not belong to this supervisor generation")
+                if (row["kind"] not in ("completed", "failed")
+                        or row["event_type"] not in ("worker.escalation", "worker.supervisor_decision")
+                        or row["delivered"] is None
+                        or row["delivered_recipient"] != recipient
+                        or row["target_recipient"] not in (None, recipient)
+                        or row["delivery_attempts"] < 1):
+                    raise ValueError("worker outbox delivery is not bound to this recipient")
+                try:
+                    payload = json.loads(row["payload"])
+                except Exception:
+                    raise ValueError("worker event payload is invalid") from None
+                attempt = payload.get("attempt") if isinstance(payload, dict) else None
+                if (type(attempt) is not int or attempt < 1
+                        or attempt != row["task_attempts"]):
+                    raise ValueError("worker callback attempt is not current")
+                decision = payload.get("decision")
+                if decision not in (None, "continue", "stop", "needs_review"):
+                    raise ValueError("worker callback decision is invalid")
+                expected_type = ("worker.escalation" if row["kind"] == "failed"
+                                 or decision == "needs_review"
+                                 else "worker.supervisor_decision")
+                expected_status = ("needs_review" if row["kind"] == "failed"
+                                   or decision == "needs_review"
+                                   else "succeeded")
+                if row["event_type"] != expected_type or row["task_status"] != expected_status:
+                    raise ValueError("worker event and terminal task state do not match")
+                if row["received"] > now + 60 or now - row["received"] > max_event_age:
+                    raise ValueError("worker event is outside the freshness bound")
+
+                # Share the existing durable one-use event fence with signed
+                # supervisor receipts; BEGIN IMMEDIATE makes concurrent callers
+                # serialize before this insert.
+                self.db.execute("INSERT INTO consumed_receipt_events(event_id,consumed) VALUES(?,?)",
+                                (event_id, now))
+                self.db.execute("UPDATE supervisors SET heartbeat=? WHERE id=? AND generation=?",
+                                (now, supervisor_id, generation))
+                self.db.execute("INSERT INTO supervisor_routes VALUES(?,?,?)",
+                                (supervisor_id, event_id, now))
+                self._audit("receipt_consumed", event_id,
+                            {"actor": "trusted-local-worker-event-consume",
+                             "event_type": row["event_type"], "generation": generation,
+                             "recipient": recipient, "attempt": attempt})
+                self._audit("supervisor_event_routed", supervisor_id,
+                            {"event_id": event_id, "event_type": row["event_type"]})
+                self.db.execute("COMMIT")
+                return {"state": "consumed", "supervisor_id": supervisor_id,
+                        "generation": generation, "event_id": event_id,
+                        "event_type": row["event_type"], "task_id": row["task_id"],
+                        "callback_kind": row["kind"], "attempt": attempt,
+                        "task_status": row["task_status"], "recipient": recipient,
+                        "provider_authenticated": False, "task_authority": False,
+                        "task_approved": False}
+            except sqlite3.IntegrityError as exc:
+                if self.db.in_transaction: self.db.execute("ROLLBACK")
+                raise ValueError("worker event consumption replay rejected") from exc
+            except Exception:
+                if self.db.in_transaction: self.db.execute("ROLLBACK")
+                raise
+
+    def confirm_supervisor_event_processing(self, supervisor_id: str, event_id: str, successor_task_id: str, *,
+                                           generation: int, recipient: str, token: str) -> dict[str, Any]:
+        """Record that an independently approved successor completed for a consumed event.
+
+        This records evidence only. It never approves, schedules, or dispatches a
+        task. The local audit actor is an operator-supplied label, not proof of
+        human or provider identity.
+        """
+        if (not isinstance(supervisor_id, str) or not supervisor_id
+                or not isinstance(event_id, str) or not event_id or len(event_id) > 193
+                or not isinstance(successor_task_id, str) or not successor_task_id or len(successor_task_id) > 193
+                or not isinstance(recipient, str) or not recipient or len(recipient) > 254
+                or type(generation) is not int or generation < 1
+                or not isinstance(token, str) or not 32 <= len(token) <= 1024):
+            raise ValueError("invalid processing evidence binding")
+        import hashlib, hmac
+        with self._lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                now = self.clock()
+                sup = self.db.execute("SELECT * FROM supervisors WHERE id=?", (supervisor_id,)).fetchone()
+                if (not sup or sup["revoked"] is not None or sup["generation"] != generation
+                        or not hmac.compare_digest(sup["token_hash"], hashlib.sha256(token.encode()).hexdigest())
+                        or not self._supervisor_is_live(sup, now)):
+                    raise ValueError("authenticated supervisor generation is not active")
+                binding = self.db.execute(
+                    "SELECT 1 FROM supervisor_recipients WHERE recipient=? AND supervisor_id=? AND enabled=1",
+                    (recipient, supervisor_id)).fetchone()
+                if not binding:
+                    raise ValueError("recipient is not the exact active supervisor binding")
+                source = self.db.execute("""
+                    SELECT e.id,e.task_id,e.kind,o.delivered,o.delivered_recipient,o.target_recipient,
+                           t.project_id,t.supervisor_id,t.supervisor_generation
+                    FROM events e JOIN outbox o ON o.id='worker:'||e.id
+                    JOIN tasks t ON t.id=e.task_id WHERE e.id=?
+                """, (event_id,)).fetchone()
+                if (not source or source["supervisor_id"] != supervisor_id
+                        or source["supervisor_generation"] != generation
+                        or source["project_id"] != sup["project_id"]
+                        or source["kind"] not in ("completed", "failed")
+                        or source["delivered"] is None or source["delivered_recipient"] != recipient
+                        or source["target_recipient"] not in (None, recipient)
+                        or not self.db.execute("SELECT 1 FROM consumed_receipt_events WHERE event_id=?", (event_id,)).fetchone()
+                        or not self.db.execute("SELECT 1 FROM supervisor_routes WHERE supervisor_id=? AND event_id=?", (supervisor_id, event_id)).fetchone()):
+                    raise ValueError("original event is not consumed and delivered for this supervisor generation")
+
+                successor = self.db.execute("""
+                    SELECT id,parent_task_id,project_id,status,approval_required,attempts,max_attempts,
+                           supervisor_id,supervisor_generation
+                    FROM tasks WHERE id=?
+                """, (successor_task_id,)).fetchone()
+                if (not successor or successor["parent_task_id"] != source["task_id"]
+                        or successor["project_id"] != source["project_id"]
+                        or successor["supervisor_id"] != supervisor_id
+                        or successor["supervisor_generation"] != generation
+                        or successor["status"] != "succeeded" or successor["approval_required"]
+                        or successor["attempts"] < 1):
+                    raise ValueError("successor is not a completed child owned by this supervisor generation")
+
+                approvals = self.db.execute(
+                    "SELECT at,details FROM audit WHERE action='task_approved' AND entity_id=? ORDER BY id",
+                    (successor_task_id,)).fetchall()
+                approval = None
+                for record in approvals:
+                    try:
+                        details = json.loads(record["details"])
+                    except (TypeError, ValueError):
+                        continue
+                    approver = details.get("actor") if isinstance(details, dict) else None
+                    if isinstance(approver, str) and approver.strip() and approver != supervisor_id:
+                        approval = (approver, record["at"])
+                        break
+                if not approval:
+                    raise ValueError("successor lacks separate audited approval")
+
+                stale_rows = self.db.execute(
+                    "SELECT details FROM audit WHERE action='worker_event_stale' AND entity_id=?",
+                    (successor_task_id,)).fetchall()
+                stale_ids = set()
+                for record in stale_rows:
+                    try:
+                        details = json.loads(record["details"])
+                        if isinstance(details, dict) and isinstance(details.get("event_id"), str):
+                            stale_ids.add(details["event_id"])
+                    except (TypeError, ValueError):
+                        pass
+                callbacks = []
+                for callback in self.db.execute(
+                        "SELECT id,kind,payload,received FROM events WHERE task_id=? AND kind='completed' ORDER BY received,id",
+                        (successor_task_id,)).fetchall():
+                    try:
+                        payload = json.loads(callback["payload"])
+                    except (TypeError, ValueError):
+                        continue
+                    if (callback["id"] not in stale_ids and isinstance(payload, dict)
+                            and type(payload.get("attempt")) is int
+                            and payload["attempt"] == successor["attempts"]):
+                        callbacks.append(callback)
+                if len(callbacks) != 1:
+                    raise ValueError("successor has no unique accepted terminal completion callback")
+                callback = callbacks[0]
+                if approval[1] > callback["received"]:
+                    raise ValueError("separate approval does not precede the terminal callback")
+                previous = self.db.execute(
+                    "SELECT * FROM supervisor_event_processing WHERE event_id=?", (event_id,)).fetchone()
+                expected = (supervisor_id, generation, recipient, successor_task_id, callback["id"],
+                            successor["attempts"], approval[0], approval[1], "completed")
+                if previous:
+                    actual = (previous["supervisor_id"], previous["generation"], previous["recipient"],
+                              previous["successor_task_id"], previous["callback_event_id"], previous["attempt"],
+                              previous["approver"], previous["approved_at"], previous["outcome"])
+                    if actual != expected:
+                        raise ValueError("original event already has different processing evidence")
+                    self.db.execute("COMMIT")
+                    result = dict(previous)
+                    result.pop("approver", None)
+                    result["approval_audit_present"] = True
+                    result.update({"state": "already_confirmed", "provider_authenticated": False,
+                                   "task_authority": False})
+                    return result
+                self.db.execute("""
+                    INSERT INTO supervisor_event_processing
+                      (event_id,supervisor_id,generation,recipient,successor_task_id,callback_event_id,
+                       attempt,approver,approved_at,outcome,recorded)
+                    VALUES(?,?,?,?,?,?,?,?,?,'completed',?)
+                """, (event_id, supervisor_id, generation, recipient, successor_task_id,
+                      callback["id"], successor["attempts"], approval[0], approval[1], now))
+                self._audit("supervisor_event_processing_confirmed", event_id,
+                            {"actor": supervisor_id, "generation": generation,
+                             "successor_task_id": successor_task_id, "attempt": successor["attempts"],
+                             "callback_event_id": callback["id"], "outcome": "completed"})
+                self.db.execute("COMMIT")
+                return {"state": "confirmed", "event_id": event_id,
+                        "supervisor_id": supervisor_id, "generation": generation,
+                        "successor_task_id": successor_task_id, "callback_event_id": callback["id"],
+                        "attempt": successor["attempts"], "approval_audit_present": True,
+                        "outcome": "completed", "recorded": now,
+                        "provider_authenticated": False, "task_authority": False}
+            except sqlite3.IntegrityError as exc:
+                if self.db.in_transaction:
+                    self.db.execute("ROLLBACK")
+                raise ValueError("processing evidence conflicts with an existing event or attempt") from exc
+            except Exception:
+                if self.db.in_transaction:
+                    self.db.execute("ROLLBACK")
                 raise
 
     def route_supervisor_event(self, supervisor_id: str, event_id: str, *, issued: int, signature: str, token: str):
