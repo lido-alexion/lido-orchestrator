@@ -1,7 +1,9 @@
 """Synthetic invocation-rotation and interruption recovery coverage."""
 import hashlib
 import json
+import sqlite3
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -117,6 +119,59 @@ class SupervisorMemoryRecoveryRehearsalTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             supervisor_memory.get_checkpoint(
                 self.db, self.supervisor, self.generation, self.token, lease=second, now=1_009)
+
+    def test_checkpoint_rolls_back_when_lease_expires_before_commit_recheck(self):
+        lease = execution_lease.acquire(
+            self.db, self.supervisor, generation=self.generation, token=self.token,
+            ttl_seconds=5, now=1_000)
+        samples = iter((1_001, 1_006))
+        with self.assertRaises(ExecutionLeaseLost):
+            supervisor_memory.save_checkpoint(
+                self.db, self.supervisor, self.generation, self.token,
+                {"pending_review": "fixture-task-expiry"}, "must roll back",
+                lease=lease, expected_revision=None, clock=lambda: next(samples))
+        self.assertFalse(self.db.in_transaction)
+        self.assertIsNone(self.db.execute(
+            "SELECT 1 FROM supervisor_checkpoints WHERE supervisor_id=?", (self.supervisor,)
+        ).fetchone())
+
+    def test_checkpoint_samples_clock_after_real_writer_lock_wait(self):
+        current = [1_000.0]
+        lease = execution_lease.acquire(
+            self.db, self.supervisor, generation=self.generation, token=self.token,
+            ttl_seconds=5, now=current[0])
+        blocker = sqlite3.connect(self.path, timeout=1, isolation_level=None)
+        blocker.execute("BEGIN IMMEDIATE")
+        attempted = threading.Event()
+        self.db.set_trace_callback(
+            lambda sql: attempted.set() if sql.upper().startswith("BEGIN IMMEDIATE") else None)
+        outcome = []
+
+        def save():
+            try:
+                supervisor_memory.save_checkpoint(
+                    self.db, self.supervisor, self.generation, self.token,
+                    {"pending_review": "fixture-lock-expiry"}, "must not commit",
+                    lease=lease, expected_revision=None, clock=lambda: current[0])
+                outcome.append(None)
+            except Exception as exc:
+                outcome.append(exc)
+
+        thread = threading.Thread(target=save)
+        thread.start()
+        self.assertTrue(attempted.wait(5))
+        current[0] += 6
+        blocker.commit()
+        thread.join(10)
+        self.db.set_trace_callback(None)
+        blocker.close()
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(1, len(outcome))
+        self.assertIsInstance(outcome[0], ExecutionLeaseLost)
+        self.assertFalse(self.db.in_transaction)
+        self.assertIsNone(self.db.execute(
+            "SELECT 1 FROM supervisor_checkpoints WHERE supervisor_id=?", (self.supervisor,)
+        ).fetchone())
 
 
 if __name__ == "__main__":

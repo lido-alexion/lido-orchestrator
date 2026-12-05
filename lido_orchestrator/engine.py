@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import hashlib
 import hmac
+import math
 import sqlite3
 import time
 import threading
@@ -12,7 +13,7 @@ import re
 from urllib.parse import unquote, urlsplit
 from pathlib import Path
 from typing import Any, Protocol
-from . import execution_lease, resource_cleanup, supervisor_memory
+from . import execution_lease, process_observation, resource_cleanup, supervisor_memory, supervisor_operations
 
 
 class WorkerAdapter(Protocol):
@@ -77,8 +78,115 @@ class Engine:
         # and resource-cleanup migrations have completed.
         execution_lease.initialize(self.db)
         supervisor_memory.initialize(self.db)
+        supervisor_operations.initialize(self.db)
 
     def close(self): self.db.close()
+
+    def classify_supervisor_obligations(self, supervisor_id: str, generation: int, *,
+                                        overdue_seconds: int = 3600, limit: int = 500):
+        """Read-only bounded view of exact-generation operational obligations."""
+        with self._lock:
+            return supervisor_operations.classify(self.db, supervisor_id, generation,
+                now=self.clock(), overdue_seconds=overdue_seconds, limit=limit)
+
+    def transition_supervisor_alerts(self, supervisor_id: str, generation: int, token: str, *,
+                                     lease, overdue_seconds: int = 3600, limit: int = 500):
+        """Reclassify and persist alert state atomically under the current #19 fence."""
+        with self._lock:
+            return supervisor_operations.transition_alerts(self.db, supervisor_id, generation,
+                token, lease=lease, clock=self.clock, overdue_seconds=overdue_seconds,
+                limit=limit, stale_seconds=self.supervisor_stale_seconds)
+
+    def supervisor_alerts(self, supervisor_id: str, generation: int, *, limit: int = 100):
+        with self._lock:
+            return supervisor_operations.read_alerts(self.db, supervisor_id, generation, limit=limit)
+
+    def invoke_supervisor_operations(self, supervisor_id: str, generation: int, token: str, *,
+                                     deadline_seconds: int, lease_seconds: int = 300,
+                                     overdue_seconds: int = 3600):
+        """Run one authenticated, deadline bounded, read-only operations scan."""
+        with self._lock:
+            return supervisor_operations.invoke(self.db, self, supervisor_id, generation, token,
+                deadline_seconds=deadline_seconds, lease_seconds=lease_seconds,
+                overdue_seconds=overdue_seconds)
+
+    def observe_supervisor_processes(self, supervisor_id: str, generation: int, token: str, *,
+                                     lease_seconds: int = 60):
+        """Independently observe only registered PIDs for exact current attempts."""
+        if type(lease_seconds) is not int or not 1 <= lease_seconds <= 3600:
+            raise ValueError("process observation lease bound is invalid")
+        if not isinstance(token, str) or not 32 <= len(token) <= 1024:
+            raise ValueError("supervisor token length rejected before heartbeat")
+        with self._lock:
+            self._supervisor_heartbeat(supervisor_id, token=token, generation=generation)
+            lease = execution_lease.acquire(self.db, supervisor_id, generation=generation,
+                token=token, ttl_seconds=lease_seconds, clock=self.clock,
+                stale_seconds=self.supervisor_stale_seconds)
+            try:
+                return process_observation.observe_registered(self.db, supervisor_id, generation,
+                    token, lease, clock=self.clock, stale_seconds=self.supervisor_stale_seconds)
+            finally:
+                execution_lease.release(self.db, lease, token=token, clock=self.clock,
+                                        stale_seconds=self.supervisor_stale_seconds)
+
+    def link_supervisor_task(self, supervisor_id: str, generation: int, token: str,
+                             task_id: str, work_key: str, *, lease_seconds: int = 60):
+        """Link one unassigned task to an existing normalized responsibility."""
+        if type(lease_seconds) is not int or not 1 <= lease_seconds <= 3600:
+            raise ValueError("work linkage lease bound is invalid")
+        if not isinstance(token, str) or not 32 <= len(token) <= 1024:
+            raise ValueError("supervisor token length rejected before heartbeat")
+        with self._lock:
+            self._supervisor_heartbeat(supervisor_id, token=token, generation=generation)
+            lease = execution_lease.acquire(self.db, supervisor_id, generation=generation,
+                token=token, ttl_seconds=lease_seconds, clock=self.clock,
+                stale_seconds=self.supervisor_stale_seconds)
+            try:
+                return supervisor_operations.link_task_to_responsibility(self.db, supervisor_id,
+                    generation, token, task_id, work_key, lease=lease, clock=self.clock,
+                    stale_seconds=self.supervisor_stale_seconds)
+            finally:
+                execution_lease.release(self.db, lease, token=token, clock=self.clock,
+                                        stale_seconds=self.supervisor_stale_seconds)
+
+    def review_supervisor_result(self, supervisor_id: str, generation: int, token: str,
+                                 event_id: str, *, attempt: int, disposition: str,
+                                 actor: str, note: str, lease_seconds: int = 45,
+                                 deadline_seconds: int = 60, monotonic=None):
+        """Heartbeat and fence a durable ordinary worker result review."""
+        import time
+        if (type(deadline_seconds) is not int or not 1 <= deadline_seconds <= 3600
+                or type(lease_seconds) is not int or not 1 <= lease_seconds <= deadline_seconds):
+            raise ValueError("deadline and lease bounds are invalid")
+        if not isinstance(token, str) or not 32 <= len(token) <= 1024:
+            raise ValueError("supervisor token length rejected before heartbeat")
+        monotonic = monotonic or time.monotonic
+        if not callable(monotonic):
+            raise ValueError("monotonic must be callable")
+        deadline = monotonic() + deadline_seconds
+        with self._lock:
+            self._supervisor_heartbeat(supervisor_id, token=token, generation=generation,
+                deadline_monotonic=deadline, monotonic=monotonic)
+            if monotonic() >= deadline:
+                raise TimeoutError("review invocation deadline expired after heartbeat")
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise TimeoutError("review invocation deadline expired before lease acquisition")
+            lease = execution_lease.acquire(self.db, supervisor_id, generation=generation,
+                token=token, ttl_seconds=min(float(lease_seconds), remaining), clock=self.clock,
+                deadline_monotonic=deadline, monotonic=monotonic,
+                stale_seconds=self.supervisor_stale_seconds)
+            try:
+                if monotonic() >= deadline:
+                    raise TimeoutError("review invocation deadline expired before disposition")
+                return supervisor_operations.record_result_review(self.db, supervisor_id,
+                    generation, token, event_id, attempt=attempt, disposition=disposition,
+                    actor=actor, note=note, lease=lease, clock=self.clock,
+                    stale_seconds=self.supervisor_stale_seconds,
+                    deadline_monotonic=deadline, monotonic=monotonic)
+            finally:
+                execution_lease.release(self.db, lease, token=token, clock=self.clock,
+                                        stale_seconds=self.supervisor_stale_seconds)
 
     def own_worker_resource(self, task_id: str, kind: str, path: str | Path, managed_root: str | Path):
         """Record a worker-created resource with a filesystem identity snapshot."""
@@ -316,7 +424,7 @@ class Engine:
                     sql += " AND id=?"
                     params += (event_id,)
                 if recipient is not None:
-                    sql += " AND (outbox.event_type!='supervisor.comment_notification' OR " \
+                    sql += " AND (outbox.event_type NOT IN ('supervisor.comment_notification','supervisor.obligation_alert') OR " \
                         "COALESCE((SELECT value FROM control WHERE key='emergency_stop'),'1')='0')"
                     sql += " AND ((outbox.event_type IN ('worker.escalation','worker.supervisor_decision') " \
                         "AND EXISTS (SELECT 1 FROM events e JOIN tasks t ON t.id=e.task_id " \
@@ -329,8 +437,15 @@ class Engine:
                         "WHERE s.id=outbox.target_supervisor_id AND s.generation=outbox.target_generation " \
                         "AND outbox.target_recipient=? AND r.recipient=outbox.target_recipient " \
                         "AND r.enabled=1 AND s.revoked IS NULL AND s.lifecycle='active' " \
+                        "AND COALESCE(s.heartbeat,s.created)+?>?)) OR " \
+                        "(outbox.event_type='supervisor.obligation_alert' AND EXISTS (" \
+                        "SELECT 1 FROM supervisors s JOIN supervisor_recipients r ON r.supervisor_id=s.id " \
+                        "WHERE s.id=outbox.target_supervisor_id AND s.generation=outbox.target_generation " \
+                        "AND outbox.target_recipient=? AND r.recipient=outbox.target_recipient " \
+                        "AND r.enabled=1 AND s.revoked IS NULL AND s.lifecycle='active' " \
                         "AND COALESCE(s.heartbeat,s.created)+?>?)))"
                     params += (recipient, self.supervisor_stale_seconds, now,
+                               recipient, self.supervisor_stale_seconds, now,
                                recipient, self.supervisor_stale_seconds, now)
                 rows = self.db.execute(sql + " ORDER BY created LIMIT ?", params + (limit,)).fetchall()
                 result = []
@@ -381,6 +496,38 @@ class Engine:
         if not stop or stop[0] != "0":
             return False
         allowed = ("worker.escalation", "worker.supervisor_decision")
+        if event_type == "supervisor.obligation_alert":
+            notification = self.db.execute("SELECT payload,target_supervisor_id,target_generation,target_recipient FROM outbox WHERE id=? AND event_type=?",
+                                           (event_id,event_type)).fetchone()
+            if not notification or notification["target_recipient"] != recipient:
+                return False
+            try:
+                payload=json.loads(notification["payload"])
+                required={"supervisor_id","generation","obligation_key","kind","state","revision"}
+                if (not isinstance(payload,dict) or set(payload)!=required
+                        or payload["supervisor_id"]!=notification["target_supervisor_id"]
+                        or payload["generation"]!=notification["target_generation"]
+                        or type(payload["generation"]) is not int
+                        or not isinstance(payload["obligation_key"],str)
+                        or not isinstance(payload["kind"],str)
+                        or payload["state"] not in {"active","resolved"}
+                        or type(payload["revision"]) is not int or payload["revision"]<1):
+                    return False
+                seed=f"{payload['supervisor_id']}\0{payload['generation']}\0{payload['obligation_key']}\0{payload['revision']}\0{payload['state']}\0{recipient}"
+                if event_id!="supervisor-alert:"+hashlib.sha256(seed.encode()).hexdigest(): return False
+            except Exception:
+                return False
+            transition=self.db.execute("""SELECT 1 FROM supervisor_obligation_transitions t
+                WHERE t.supervisor_id=? AND t.generation=? AND t.obligation_key=? AND t.revision=?
+                  AND t.to_state=?""",(payload["supervisor_id"],payload["generation"],
+                  payload["obligation_key"],payload["revision"],payload["state"])).fetchone()
+            if not transition: return False
+            return self.db.execute("""SELECT 1 FROM supervisors s JOIN supervisor_recipients r
+                ON r.supervisor_id=s.id JOIN outbox o ON o.target_supervisor_id=s.id
+                WHERE o.id=? AND o.target_generation=s.generation AND o.target_recipient=?
+                  AND r.recipient=o.target_recipient AND r.enabled=1 AND s.revoked IS NULL
+                  AND s.lifecycle='active' AND COALESCE(s.heartbeat,s.created)+?>?""",
+                (event_id,recipient,self.supervisor_stale_seconds,now)).fetchone() is not None
         if event_type == "supervisor.comment_notification":
             notification = self.db.execute(
                 "SELECT payload,target_supervisor_id,target_generation,target_recipient FROM outbox "
@@ -698,22 +845,40 @@ class Engine:
             for r in self.db.execute("SELECT id,status,updated,supervisor_generation FROM tasks WHERE supervisor_id=? ORDER BY created",(supervisor_id,))]
         return result
 
-    def supervisor_heartbeat(self, supervisor_id: str, *, token: str, generation: int | None = None) -> dict:
+    def supervisor_heartbeat(self, supervisor_id: str, *, token: str, generation: int | None = None,
+                             deadline_monotonic: float | None = None, monotonic=None) -> dict:
         with self._lock:
-            return self._supervisor_heartbeat(supervisor_id, token=token, generation=generation)
+            return self._supervisor_heartbeat(supervisor_id, token=token, generation=generation,
+                deadline_monotonic=deadline_monotonic, monotonic=monotonic)
 
-    def _supervisor_heartbeat(self, supervisor_id: str, *, token: str, generation: int | None = None) -> dict:
+    def _supervisor_heartbeat(self, supervisor_id: str, *, token: str, generation: int | None = None,
+                              deadline_monotonic: float | None = None, monotonic=None) -> dict:
         import hashlib, hmac
+        import time
+        if deadline_monotonic is not None and (type(deadline_monotonic) not in (int, float)
+                or not math.isfinite(deadline_monotonic) or not callable(monotonic)):
+            raise ValueError("a finite monotonic deadline and clock are required")
         self.db.execute("BEGIN IMMEDIATE")
         try:
+            if deadline_monotonic is not None and monotonic() >= deadline_monotonic:
+                raise TimeoutError("invocation deadline expired during heartbeat")
             row=self.db.execute("SELECT * FROM supervisors WHERE id=?",(supervisor_id,)).fetchone()
-            age = self.clock() - (row["heartbeat"] if row and row["heartbeat"] is not None else row["created"] if row else 0)
+            now=self.clock()
+            age = now - (row["heartbeat"] if row and row["heartbeat"] is not None else row["created"] if row else 0)
             if (not row or row["revoked"] is not None or row["lifecycle"] not in ("active", "stale") or age >= self.supervisor_inactive_seconds
                 or (generation is not None and generation != row["generation"])
                 or not isinstance(token,str) or not hmac.compare_digest(row["token_hash"],hashlib.sha256(token.encode()).hexdigest())):
                 raise ValueError("supervisor heartbeat rejected")
-            now=self.clock(); self.db.execute("UPDATE supervisors SET heartbeat=?,lifecycle='active',lifecycle_since=? WHERE id=? AND generation=?",(now,now,supervisor_id,row["generation"]))
+            self.db.execute("UPDATE supervisors SET heartbeat=?,lifecycle='active',lifecycle_since=? WHERE id=? AND generation=?",(now,now,supervisor_id,row["generation"]))
             self._audit("supervisor_heartbeat",supervisor_id,{"generation":row["generation"]})
+            finished=self.clock()
+            current=self.db.execute("SELECT revoked,generation,lifecycle,heartbeat,token_hash FROM supervisors WHERE id=?",(supervisor_id,)).fetchone()
+            if ((deadline_monotonic is not None and monotonic() >= deadline_monotonic)
+                or finished - now >= self.supervisor_stale_seconds or current is None
+                or current[0] is not None or current[1] != row["generation"]
+                or current[2] != "active" or current[3] != now
+                or not hmac.compare_digest(current[4],hashlib.sha256(token.encode()).hexdigest())):
+                raise ValueError("supervisor heartbeat expired or changed before commit")
             self.db.execute("COMMIT")
             return {"supervisor_id":supervisor_id,"generation":row["generation"],"heartbeat":now,"lease_until":now+self.supervisor_stale_seconds}
         except Exception:
@@ -1483,6 +1648,7 @@ class Engine:
                read_only: bool | None = None, max_attempts: int = 3,
                parent_task_id: str | None = None,
                supervisor_id: str | None = None,
+               responsibility_work_key: str | None = None,
                workflow_budget: int | None = None, workflow_max_depth: int | None = None,
                workflow_timeout: int | None = None) -> str:
         if not intention.strip() or len(intention) > self.MAX_INTENTION_CHARS: raise ValueError("intention must contain 1–4000 characters")
@@ -1497,6 +1663,26 @@ class Engine:
                 if (not supervisor or supervisor["revoked"] is not None or supervisor["lifecycle"] != "active"
                         or self.clock()-(supervisor["heartbeat"] if supervisor["heartbeat"] is not None else supervisor["created"]) >= self.supervisor_stale_seconds):
                     raise ValueError("new assignment requires an active supervisor for this project")
+            responsibility_owner = None
+            if responsibility_work_key is not None:
+                if supervisor_id is not None:
+                    raise ValueError("responsibility work-key attestation requires an unassigned task submission")
+                responsibility_owner = self.db.execute("""SELECT o.work_key,o.supervisor_id,o.generation,s.project_id AS owner_project_id
+                    FROM responsibility_owners o JOIN responsibilities r ON r.work_key=o.work_key
+                      AND r.supervisor_id=o.supervisor_id AND r.generation=o.generation
+                    JOIN supervisors s ON s.id=o.supervisor_id
+                    WHERE o.work_key=?""", (responsibility_work_key,)).fetchone()
+                if not responsibility_owner or responsibility_owner["owner_project_id"] != project_id:
+                    raise ValueError("responsibility work key is not owned by the exact active supervisor generation")
+                attesting_supervisor = self.db.execute("SELECT * FROM supervisors WHERE id=?",
+                    (responsibility_owner["supervisor_id"],)).fetchone()
+                if (not attesting_supervisor or attesting_supervisor["generation"] != responsibility_owner["generation"]
+                        or attesting_supervisor["revoked"] is not None or attesting_supervisor["lifecycle"] != "active"
+                        or self.clock()-(attesting_supervisor["heartbeat"] if attesting_supervisor["heartbeat"] is not None else attesting_supervisor["created"]) >= self.supervisor_stale_seconds):
+                    raise ValueError("responsibility submission attestation requires an active current owner generation")
+                if responsibility_work_key.startswith("work:") and not responsibility_work_key.startswith(
+                        "work:" + project_id.casefold() + ":"):
+                    raise ValueError("normalized responsibility work key does not match project")
             depth, workflow_id = 0, None
             if parent_task_id:
                 parent = self.db.execute("SELECT project_id,status,workflow_id,depth,supervisor_id,supervisor_generation FROM tasks WHERE id=?", (parent_task_id,)).fetchone()
@@ -1543,8 +1729,13 @@ class Engine:
                 owner_id, owner_generation = None, None
             self.db.execute("INSERT INTO tasks(id,project_id,intention,status,approval_required,read_only,max_attempts,available_at,created,updated,parent_task_id,workflow_id,depth,supervisor_id,supervisor_generation) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                             (tid, project_id, intention, status, int(approval_required), int(task_ro), max_attempts, now, now, now, parent_task_id, workflow_id, depth, owner_id, owner_generation))
+            if responsibility_owner is not None:
+                self.db.execute("INSERT INTO task_work_submission_attestations(task_id,work_key,supervisor_id,generation,submitted_at,source) VALUES(?,?,?,?,?,'trusted_local_submit')",
+                    (tid, responsibility_owner["work_key"], responsibility_owner["supervisor_id"], responsibility_owner["generation"], now))
             self._audit("task_submitted", tid, {"project_id": project_id, "approval_required": approval_required,
-                        "read_only": task_ro, "parent_task_id": parent_task_id})
+                        "read_only": task_ro, "parent_task_id": parent_task_id,
+                        "responsibility_work_key": responsibility_work_key,
+                        "responsibility_attestation": "trusted_local_submit" if responsibility_owner is not None else "absent"})
             if own_tx: self.db.execute("COMMIT")
             return tid
         except Exception:

@@ -167,7 +167,7 @@ class CodexWorker:
                     with self._lock: cancelled = task["id"] in self._cancelled_tasks
                     if cancelled: return
                     if self.event_sink:
-                        self.event_sink(task["idempotency_key"] + f":attempt-{task['attempt']}:result", task["id"], "failed", {"error": "Codex task timed out", "attempt": task["attempt"]})
+                        self.event_sink(task["idempotency_key"] + f":attempt-{task['attempt']}:result", task["id"], "failed", {"error": "Codex task timed out", "attempt": task["attempt"], "generation": task.get("generation", 1)})
                     return
                 for reader in readers: reader.join(timeout=2)
                 if self.process_exited: self.process_exited(task["id"], task["attempt"], task.get("generation", 1), proc.pid, proc.returncode)
@@ -183,7 +183,7 @@ class CodexWorker:
                 if cancelled: return
                 result = subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
                 structured = json.loads(output_path.read_text(encoding="utf-8")) if result.returncode == 0 else {}
-                payload = {**structured, "attempt": task["attempt"], "decision": structured.get("decision", "stop"),
+                payload = {**structured, "attempt": task["attempt"], "generation": task.get("generation", 1), "decision": structured.get("decision", "stop"),
                            "summary": structured.get("summary", result.stdout[-8000:]),
                            "stderr": result.stderr[-2000:], "exit_code": result.returncode, "scratch_project": True}
                 accepted = False
