@@ -225,7 +225,7 @@ class SMTPOutboxAdapter:
             return 0
         items = self.engine.claim_outbox(owner="smtp-adapter", limit=1,
             lease_seconds=min(5000, max(60, int(self.config.timeout * 8 + self.config.min_interval + 10))),
-            event_types=("worker.escalation", "worker.supervisor_decision", "supervisor.comment_notification"), recipient=self.config.recipients[0],
+            event_types=("worker.escalation", "worker.supervisor_decision", "supervisor.comment_notification", "supervisor.obligation_alert"), recipient=self.config.recipients[0],
             event_id=event_id)
         if not items: return 0
         item = items[0]
@@ -261,14 +261,28 @@ class SMTPOutboxAdapter:
         if len(self.config.recipients) != 1:
             raise RuntimeError("SMTP bridge delivery requires exactly one target recipient")
         event_type = item.get("event_type")
-        if event_type not in ("worker.escalation", "worker.supervisor_decision", "supervisor.comment_notification") or not self.engine.supervisor_outbox_eligible(event_id, self.config.recipients[0], event_type):
+        if event_type not in ("worker.escalation", "worker.supervisor_decision", "supervisor.comment_notification", "supervisor.obligation_alert") or not self.engine.supervisor_outbox_eligible(event_id, self.config.recipients[0], event_type):
             raise RuntimeError("SMTP event is not eligible for this active supervisor recipient")
         msg = EmailMessage()
         msg["From"], msg["To"] = self.config.sender, ", ".join(self.config.recipients)
         msg["Subject"] = f"{self.config.subject_prefix} {event_type}"
         msg["Message-ID"] = f"<{hashlib.sha256(event_id.encode()).hexdigest()}@lido.local>"
         msg["Date"] = formatdate(self.clock(), usegmt=True)
-        if event_type == "supervisor.comment_notification":
+        if event_type == "supervisor.obligation_alert":
+            try:
+                payload=json.loads(item["payload"])
+                if (not isinstance(payload,dict) or payload.get("supervisor_id")!=item.get("target_supervisor_id")
+                        or payload.get("generation")!=item.get("target_generation")
+                        or payload.get("state") not in {"active","resolved"}
+                        or not isinstance(payload.get("kind"),str)):
+                    raise ValueError
+            except Exception:
+                raise RuntimeError("SMTP operational alert payload is invalid") from None
+            msg.set_content("A local supervisor obligation changed state. This notice is informational only; it does not approve, authorize, or dispatch work.\n"
+                f"Supervisor generation: {payload['supervisor_id']}:{payload['generation']}\n"
+                f"Obligation class: {payload['kind']}\nState: {payload['state']}\n"
+                f"Notification identifier: {event_id}\nInspect the authenticated local operations report for current evidence.\n")
+        elif event_type == "supervisor.comment_notification":
             try:
                 payload = json.loads(item["payload"])
                 if (not isinstance(payload, dict) or payload.get("target_id") != item.get("target_supervisor_id")

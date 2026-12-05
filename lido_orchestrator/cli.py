@@ -106,6 +106,9 @@ def main(argv=None):
     a=ss.add_parser("status"); a.add_argument("supervisor_id")
     a=ss.add_parser("unregister"); a.add_argument("supervisor_id"); a.add_argument("--actor",required=True)
     a=ss.add_parser("heartbeat"); a.add_argument("supervisor_id"); a.add_argument("--generation",type=int)
+    a=ss.add_parser("operations",help="heartbeat once, acquire an execution fence, scan obligations, and persist alert transitions"); a.add_argument("supervisor_id"); a.add_argument("--generation",type=int,required=True); a.add_argument("--deadline-seconds",type=int,default=300); a.add_argument("--lease-seconds",type=int,default=240); a.add_argument("--overdue-seconds",type=int,default=3600)
+    a=ss.add_parser("link-task",help="link one exact unassigned task to an owned normalized responsibility key"); a.add_argument("supervisor_id"); a.add_argument("task_id"); a.add_argument("work_key"); a.add_argument("--generation",type=int,required=True); a.add_argument("--lease-seconds",type=int,default=60)
+    a=ss.add_parser("review-result",help="append a review disposition for one exact completed worker result"); a.add_argument("supervisor_id"); a.add_argument("event_id"); a.add_argument("--generation",type=int,required=True); a.add_argument("--attempt",type=int,required=True); a.add_argument("--disposition",choices=["reviewed","needs_followup"],required=True); a.add_argument("--actor",required=True); a.add_argument("--note",default=""); a.add_argument("--deadline-seconds",type=int,default=60); a.add_argument("--lease-seconds",type=int,default=45)
     a=ss.add_parser("lifecycle"); a.add_argument("supervisor_id"); a.add_argument("action",choices=["suspend","resume","complete","deboard","takeover"]); a.add_argument("--actor",required=True)
     a=ss.add_parser("adopt"); a.add_argument("task_id"); a.add_argument("supervisor_id"); a.add_argument("--actor",required=True,help="trusted local operator making an audited recovery decision")
     a=ss.add_parser("dispose"); a.add_argument("task_id"); a.add_argument("--actor",required=True); a.add_argument("--reason",required=True)
@@ -120,7 +123,7 @@ def main(argv=None):
     a=ss.add_parser("bind-recipient"); a.add_argument("supervisor_id"); a.add_argument("recipient"); a.add_argument("--actor",required=True)
     a=ss.add_parser("unbind-recipient"); a.add_argument("recipient"); a.add_argument("--actor",required=True)
     a=sub.add_parser("register-project"); a.add_argument("project_id"); a.add_argument("root"); a.add_argument("--writable",action="store_true")
-    a=sub.add_parser("submit"); a.add_argument("project_id"); a.add_argument("intention"); a.add_argument("--no-approval",action="store_true"); a.add_argument("--read-only",action="store_true",default=None); a.add_argument("--max-attempts",type=int,default=3); a.add_argument("--supervisor",help="scope this new assignment to an active registered supervisor")
+    a=sub.add_parser("submit"); a.add_argument("project_id"); a.add_argument("intention"); a.add_argument("--no-approval",action="store_true"); a.add_argument("--read-only",action="store_true",default=None); a.add_argument("--max-attempts",type=int,default=3); a.add_argument("--supervisor",help="scope this new assignment to an active registered supervisor"); a.add_argument("--responsibility-work-key",help="explicit normalized work key attested at trusted-local task submission")
     a.add_argument("--workflow-budget",type=int,default=None,help="durable total task/dispatch budget for this workflow")
     a.add_argument("--workflow-max-depth",type=int,default=None); a.add_argument("--workflow-timeout",type=int,default=None,help="workflow lifetime in seconds")
     a=sub.add_parser("approve"); a.add_argument("task_id"); a.add_argument("--actor",default="local-operator")
@@ -201,7 +204,7 @@ def main(argv=None):
         notifier = notifier(engine, config)
     try:
         if args.cmd=="register-project": engine.register_project(args.project_id,args.root,read_only=not args.writable); out={"registered":args.project_id}
-        elif args.cmd=="info": out={"commands":["supervisor register|list|responsibilities|responsibility-backfill|responsibility|responsibility-batch|responsibility-history|responsibility-transfer|status|heartbeat|lifecycle|adopt|dispose|reap|unregister|route|receive|consume|confirm-processing|comment-notify|comment-status|inbox|bind-recipient|unbind-recipient","release enqueue|claim|heartbeat|intent|evidence|resolve|synthetic|recover|hold|policy|event-source|poll|tick|drive|schedule|observe|live-observe|observe-schedule|capture|list|inspect|history|prioritize|suspend|resume|cancel|retry|metrics","register-project","submit","approve","status","reconcile","serve","smtp-deliver","verify-receipt","worker-resource-verify","worker-resource-authorize","worker-resource-cleanup","worker-resource-policy"],"defaults":{"dispatch":"disabled unless explicitly opted in","release_claim":"disabled unless --enable-shadow; local SQLite only","release_synthetic":"disabled unless --enable-shadow; deterministic local fixture only","release_poll":"disabled unless --enable-shadow and --fixture-only; caller-supplied JSON only; no fetcher","release_observe":"mocked GitHub REST GET fixture only; advisory; no network","release_live_observe":"disabled unless --enable-read-only-provider; operator token on stdin; bounded GET-only to api.github.com; advisory","release_observation_schedule":"disabled unless --enable-read-only-provider and --enable-shadow; supplied token on stdin; bounded 1..100 tick GET-only schedule at 300 seconds; restart-deduplicated advisory captures; no service","release_capture":"disabled unless --enable-shadow; sanitized local summary only","release_retry":"never-attempted cancelled items only","approval":"required","network_listener":False,"responsibility_claims":"atomic; CLI and Engine registration require declarations; complete admin-reviewed legacy backfill gates all new claims","worker_resource_cleanup":"dry-run; --execute required for explicit deletion","automatic_worker_cleanup":"disabled unless --automatic-worker-cleanup is set; process_free attempts only","supervisor_lease_stale_seconds":args.supervisor_stale_seconds,"supervisor_inactive_seconds":args.supervisor_inactive_seconds,"supervisor_orphan_seconds":args.supervisor_orphan_seconds}}
+        elif args.cmd=="info": out={"commands":["supervisor register|list|responsibilities|responsibility-backfill|responsibility|responsibility-batch|responsibility-history|responsibility-transfer|status|heartbeat|operations|link-task|review-result|lifecycle|adopt|dispose|reap|unregister|route|receive|consume|confirm-processing|comment-notify|comment-status|inbox|bind-recipient|unbind-recipient","release enqueue|claim|heartbeat|intent|evidence|resolve|synthetic|recover|hold|policy|event-source|poll|tick|drive|schedule|observe|live-observe|observe-schedule|capture|list|inspect|history|prioritize|suspend|resume|cancel|retry|metrics","register-project","submit","approve","status","reconcile","serve","smtp-deliver","verify-receipt","worker-resource-verify","worker-resource-authorize","worker-resource-cleanup","worker-resource-policy"],"defaults":{"dispatch":"disabled unless explicitly opted in","release_claim":"disabled unless --enable-shadow; local SQLite only","release_synthetic":"disabled unless --enable-shadow; deterministic local fixture only","release_poll":"disabled unless --enable-shadow and --fixture-only; caller-supplied JSON only; no fetcher","release_observe":"mocked GitHub REST GET fixture only; advisory; no network","release_live_observe":"disabled unless --enable-read-only-provider; operator token on stdin; bounded GET-only to api.github.com; advisory","release_observation_schedule":"disabled unless --enable-read-only-provider and --enable-shadow; supplied token on stdin; bounded 1..100 tick GET-only schedule at 300 seconds; restart-deduplicated advisory captures; no service","release_capture":"disabled unless --enable-shadow; sanitized local summary only","release_retry":"never-attempted cancelled items only","approval":"required","network_listener":False,"responsibility_claims":"atomic; CLI and Engine registration require declarations; complete admin-reviewed legacy backfill gates all new claims","worker_resource_cleanup":"dry-run; --execute required for explicit deletion","automatic_worker_cleanup":"disabled unless --automatic-worker-cleanup is set; process_free attempts only","supervisor_lease_stale_seconds":args.supervisor_stale_seconds,"supervisor_inactive_seconds":args.supervisor_inactive_seconds,"supervisor_orphan_seconds":args.supervisor_orphan_seconds}}
         elif args.cmd=="release":
             coordinator=ReleaseCoordinator(engine.db, clock=engine.clock, enabled=getattr(args,"enable_shadow",False), supervisor_engine=engine,
                                            fallback_seconds=getattr(args,"fallback_seconds",300))
@@ -420,6 +423,38 @@ def main(argv=None):
             elif args.supervisor_cmd=="unregister": engine.unregister_supervisor(args.supervisor_id,actor=args.actor); out={"revoked":args.supervisor_id}
             elif args.supervisor_cmd=="heartbeat":
                 token=sys.stdin.readline(1026).strip(); out=engine.supervisor_heartbeat(args.supervisor_id,token=token,generation=args.generation)
+            elif args.supervisor_cmd in {"operations", "review-result", "link-task"}:
+                operation_deadline_at=None
+                try:
+                    if sys.stdin.isatty(): raise ValueError("supervisor token must come from private non-interactive stdin")
+                    token=sys.stdin.readline(1026).rstrip("\r\n")
+                    if not token or len(token)>1024 or sys.stdin.read(1):
+                        raise ValueError("provide exactly one bounded supervisor-token line")
+                    if hasattr(args,"deadline_seconds"):
+                        operation_deadline_at=engine.clock()+args.deadline_seconds
+                    if args.supervisor_cmd=="operations":
+                        if not 1<=args.overdue_seconds<=31536000: raise ValueError("overdue threshold must be bounded")
+                        out=engine.invoke_supervisor_operations(args.supervisor_id,args.generation,token,
+                            deadline_seconds=args.deadline_seconds,lease_seconds=args.lease_seconds,
+                            overdue_seconds=args.overdue_seconds)
+                    elif args.supervisor_cmd=="review-result":
+                        review=engine.review_supervisor_result(args.supervisor_id,args.generation,token,
+                            args.event_id,attempt=args.attempt,disposition=args.disposition,
+                            actor=args.actor,note=args.note,lease_seconds=args.lease_seconds,
+                            deadline_seconds=args.deadline_seconds)
+                        out={"state":"complete","review":review,"deadline_seconds":args.deadline_seconds,
+                             "deadline_at":operation_deadline_at,
+                             "deadline_enforced":"after writer-lock acquisition and before durable commit",
+                             "authorization_blockers":[]}
+                    else:
+                        out=engine.link_supervisor_task(args.supervisor_id,args.generation,token,
+                            args.task_id,args.work_key,lease_seconds=args.lease_seconds)
+                except Exception as exc:
+                    out={"state":"blocked","authorization_blockers":[type(exc).__name__ + ": " + str(exc)[:256]]}
+                    if isinstance(exc, TimeoutError):
+                        out["deadline_exceeded"] = True
+                    if hasattr(args,"deadline_seconds"):
+                        out.update({"deadline_seconds":args.deadline_seconds,"deadline_at":operation_deadline_at})
             elif args.supervisor_cmd=="reap": out={"changed":engine.reap_supervisors(actor=args.actor)}
             elif args.supervisor_cmd=="lifecycle":
                 new_token=secrets.token_urlsafe(32) if args.action=="takeover" else None
@@ -436,7 +471,8 @@ def main(argv=None):
                 if len(token)>1024: p.error("supervisor route rejected")
                 out=engine.route_supervisor_event(args.supervisor_id,args.event_id,issued=args.issued,signature=args.signature,token=token)
         elif args.cmd=="submit": out={"task_id":engine.submit(args.project_id,args.intention,approval_required=not args.no_approval,read_only=args.read_only,max_attempts=args.max_attempts,
-            supervisor_id=args.supervisor,workflow_budget=args.workflow_budget,workflow_max_depth=args.workflow_max_depth,workflow_timeout=args.workflow_timeout)}
+            supervisor_id=args.supervisor,responsibility_work_key=args.responsibility_work_key,
+            workflow_budget=args.workflow_budget,workflow_max_depth=args.workflow_max_depth,workflow_timeout=args.workflow_timeout)}
         elif args.cmd=="approve": engine.approve(args.task_id,actor=args.actor); out={"approved":args.task_id}
         elif args.cmd=="status": out=engine.snapshot()
         elif args.cmd=="project-snapshot": out=engine.project_snapshot(args.project_id,max_entries=args.max_entries)

@@ -79,6 +79,159 @@ class ExecutionLeaseTests(unittest.TestCase):
         self.assertEqual((winner.execution_id, winner.fencing_token), row)
         self.assertEqual(1, runs)
 
+    def test_acquire_samples_clock_after_lock_and_rolls_back_if_lease_expires_before_commit(self):
+        conn = sqlite3.connect(self.path, timeout=5, check_same_thread=False)
+        conn.execute("PRAGMA busy_timeout = 5000")
+        blocker = self.connect()
+        try:
+            blocker.execute("BEGIN IMMEDIATE")
+            attempted = threading.Event()
+            conn.set_trace_callback(lambda sql: attempted.set() if sql.upper().startswith("BEGIN IMMEDIATE") else None)
+            now = [1.0]
+            outcome = []
+            thread = threading.Thread(target=lambda: self._capture_acquire(conn, now, outcome, stale_seconds=10))
+            thread.start()
+            self.assertTrue(attempted.wait(5))
+            now[0] = 20.0
+            blocker.commit()
+            thread.join(5)
+            self.assertFalse(thread.is_alive())
+            self.assertIsInstance(outcome[0], ExecutionLeaseLost)
+            self.assertEqual((0, 0), conn.execute(
+                "SELECT (SELECT count(*) FROM execution_lease_runs), "
+                "(SELECT count(*) FROM execution_lease_heads)").fetchone())
+
+            # The heartbeat is current here, but the injected clock crosses
+            # the five second lease after writes and before the final fence.
+            now[0] = 1.0
+            ticks = iter((1.0, 10.0))
+            with self.assertRaises(ExecutionLeaseLost):
+                acquire(conn, "logical-alpha", ttl_seconds=5, clock=lambda: next(ticks),
+                        stale_seconds=100, **self.auth())
+            self.assertEqual((0, 0), conn.execute(
+                "SELECT (SELECT count(*) FROM execution_lease_runs), "
+                "(SELECT count(*) FROM execution_lease_heads)").fetchone())
+            self.assertFalse(conn.in_transaction)
+        finally:
+            conn.set_trace_callback(None)
+            if blocker.in_transaction:
+                blocker.rollback()
+            conn.close()
+            blocker.close()
+
+    def test_acquire_deadline_expiring_during_real_lock_wait_leaves_no_lease(self):
+        conn = sqlite3.connect(self.path, timeout=5, check_same_thread=False)
+        conn.execute("PRAGMA busy_timeout = 5000")
+        blocker = self.connect()
+        try:
+            blocker.execute("BEGIN IMMEDIATE")
+            attempted = threading.Event()
+            conn.set_trace_callback(lambda sql: attempted.set() if sql.upper().startswith("BEGIN IMMEDIATE") else None)
+            monotonic_now = [1.0]
+            outcome = []
+
+            def run():
+                try:
+                    outcome.append(acquire(conn, "logical-alpha", ttl_seconds=30,
+                        now=2.0, deadline_monotonic=5.0,
+                        monotonic=lambda: monotonic_now[0], **self.auth()))
+                except Exception as exc:
+                    outcome.append(exc)
+
+            thread = threading.Thread(target=run)
+            thread.start()
+            self.assertTrue(attempted.wait(5))
+            monotonic_now[0] = 6.0
+            blocker.commit()
+            thread.join(5)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(1, len(outcome))
+            self.assertIsInstance(outcome[0], TimeoutError)
+            self.assertEqual((0, 0), conn.execute(
+                "SELECT (SELECT count(*) FROM execution_lease_runs), "
+                "(SELECT count(*) FROM execution_lease_heads)").fetchone())
+            self.assertFalse(conn.in_transaction)
+        finally:
+            conn.set_trace_callback(None)
+            if blocker.in_transaction:
+                blocker.rollback()
+            conn.close()
+            blocker.close()
+
+    def test_renew_release_lock_wait_and_precommit_expiry_fail_closed(self):
+        conn = sqlite3.connect(self.path, timeout=5, check_same_thread=False)
+        conn.execute("PRAGMA busy_timeout = 5000")
+        blocker = self.connect()
+        now = [10.0]
+        try:
+            lease = acquire(conn, "logical-alpha", ttl_seconds=5, now=now[0], **self.auth())
+
+            def contend(operation, advanced_time):
+                blocker.execute("BEGIN IMMEDIATE")
+                attempted = threading.Event()
+                conn.set_trace_callback(lambda sql: attempted.set() if sql.upper().startswith("BEGIN IMMEDIATE") else None)
+                outcome = []
+                def run():
+                    try:
+                        outcome.append(operation())
+                    except Exception as exc:
+                        outcome.append(exc)
+                thread = threading.Thread(target=run)
+                thread.start()
+                self.assertTrue(attempted.wait(5))
+                now[0] = advanced_time
+                blocker.commit()
+                thread.join(5)
+                conn.set_trace_callback(None)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(1, len(outcome))
+                self.assertIsInstance(outcome[0], ExecutionLeaseLost)
+
+            contend(lambda: renew(conn, lease, token=TOKEN, ttl_seconds=50,
+                                  clock=lambda: now[0]), 16.0)
+            row = conn.execute("SELECT lease_until FROM execution_lease_heads WHERE supervisor_id='logical-alpha'").fetchone()
+            self.assertEqual(15.0, row[0])
+
+            now[0] = 20.0
+            lease = acquire(conn, "logical-alpha", ttl_seconds=5, now=now[0], **self.auth())
+            contend(lambda: release(conn, lease, token=TOKEN, clock=lambda: now[0]), 26.0)
+            state = conn.execute("""SELECT h.lease_until,r.state FROM execution_lease_heads h
+                JOIN execution_lease_runs r ON r.execution_id=h.execution_id
+                WHERE h.supervisor_id='logical-alpha'""").fetchone()
+            self.assertEqual((25.0, "active"), state)
+
+            now[0] = 30.0
+            lease = acquire(conn, "logical-alpha", ttl_seconds=5, now=now[0], **self.auth())
+            ticks = iter((30.0, 41.0))
+            with self.assertRaises(ExecutionLeaseLost):
+                renew(conn, lease, token=TOKEN, ttl_seconds=10, clock=lambda: next(ticks))
+            row = conn.execute("SELECT lease_until FROM execution_lease_heads WHERE supervisor_id='logical-alpha'").fetchone()
+            self.assertEqual(35.0, row[0], "failed renewal rolls its extension back")
+
+            now[0] = 50.0
+            lease = acquire(conn, "logical-alpha", ttl_seconds=5, now=now[0], **self.auth())
+            ticks = iter((50.0, 56.0))
+            with self.assertRaises(ExecutionLeaseLost):
+                release(conn, lease, token=TOKEN, clock=lambda: next(ticks))
+            state = conn.execute("""SELECT h.lease_until,r.state FROM execution_lease_heads h
+                JOIN execution_lease_runs r ON r.execution_id=h.execution_id
+                WHERE h.supervisor_id='logical-alpha'""").fetchone()
+            self.assertEqual((55.0, "active"), state, "failed release rolls back its state change")
+            self.assertFalse(conn.in_transaction)
+        finally:
+            conn.set_trace_callback(None)
+            if blocker.in_transaction:
+                blocker.rollback()
+            conn.close()
+            blocker.close()
+
+    def _capture_acquire(self, conn, now, outcome, *, stale_seconds):
+        try:
+            outcome.append(acquire(conn, "logical-alpha", ttl_seconds=5, clock=lambda: now[0],
+                                   stale_seconds=stale_seconds, **self.auth()))
+        except Exception as exc:
+            outcome.append(exc)
+
     def test_expired_lease_recovers_with_new_execution_and_fence(self):
         with self.connect() as conn:
             first = acquire(conn, "logical-alpha", ttl_seconds=5, now=100, **self.auth())

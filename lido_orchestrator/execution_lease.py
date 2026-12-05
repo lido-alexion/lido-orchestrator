@@ -92,6 +92,9 @@ def acquire(
     token: str,
     ttl_seconds: float = 300,
     now: float | None = None,
+    clock=None,
+    deadline_monotonic: float | None = None,
+    monotonic=None,
     stale_seconds: int = 10_800,
 ) -> ExecutionLease:
     """Acquire an exclusive execution lease or raise ``ExecutionLeaseBusy``.
@@ -102,9 +105,12 @@ def acquire(
     _validate_supervisor_id(supervisor_id)
     if now is not None:
         _validate_time(now)
+    _validate_clock(clock)
+    _validate_deadline(deadline_monotonic, monotonic)
     ttl = _validate_ttl(ttl_seconds)
     with _write_transaction(conn):
-        timestamp = _validate_time(now)
+        _check_deadline(deadline_monotonic, monotonic)
+        timestamp = _transaction_time(now, clock)
         _authorize(conn, supervisor_id, generation, token, timestamp, stale_seconds)
         row = conn.execute(
             "SELECT fencing_token, execution_id, lease_until, supervisor_generation "
@@ -138,7 +144,12 @@ def acquire(
             "lease_until = excluded.lease_until",
             (supervisor_id, generation, fencing_token, execution_id, lease_until),
         )
-    return ExecutionLease(supervisor_id, generation, execution_id, fencing_token, lease_until)
+        final_time = _transaction_time(now, clock)
+        _authorize(conn, supervisor_id, generation, token, final_time, stale_seconds)
+        lease = ExecutionLease(supervisor_id, generation, execution_id, fencing_token, lease_until)
+        _assert_current(conn, lease, final_time)
+        _check_deadline(deadline_monotonic, monotonic)
+    return lease
 
 
 def renew(
@@ -148,6 +159,7 @@ def renew(
     token: str,
     ttl_seconds: float = 300,
     now: float | None = None,
+    clock=None,
     stale_seconds: int = 10_800,
 ) -> ExecutionLease:
     """Renew only the exact, still-live execution and fencing token."""
@@ -155,8 +167,9 @@ def renew(
     ttl = _validate_ttl(ttl_seconds)
     if now is not None:
         _validate_time(now)
+    _validate_clock(clock)
     with _write_transaction(conn):
-        timestamp = _validate_time(now)
+        timestamp = _transaction_time(now, clock)
         _authorize(conn, lease.supervisor_id, lease.generation, token, timestamp, stale_seconds)
         _assert_current(conn, lease, timestamp)
         current_until = conn.execute(
@@ -176,6 +189,9 @@ def renew(
             "WHERE execution_id = ? AND fencing_token = ? AND state = 'active'",
             (new_until, lease.execution_id, lease.fencing_token),
         )
+        final_time = _transaction_time(now, clock)
+        _authorize(conn, lease.supervisor_id, lease.generation, token, final_time, stale_seconds)
+        _assert_current(conn, lease, final_time)
     return ExecutionLease(lease.supervisor_id, lease.generation, lease.execution_id, lease.fencing_token, new_until)
 
 
@@ -185,14 +201,16 @@ def release(
     *,
     token: str,
     now: float | None = None,
+    clock=None,
     stale_seconds: int = 10_800,
 ) -> None:
     """Release the exact current execution; stale releases fail closed."""
     _validate_lease(lease)
     if now is not None:
         _validate_time(now)
+    _validate_clock(clock)
     with _write_transaction(conn):
-        timestamp = _validate_time(now)
+        timestamp = _transaction_time(now, clock)
         _authorize(conn, lease.supervisor_id, lease.generation, token, timestamp, stale_seconds)
         _assert_current(conn, lease, timestamp)
         conn.execute(
@@ -205,6 +223,18 @@ def release(
             "WHERE execution_id = ? AND fencing_token = ? AND state = 'active'",
             (timestamp, timestamp, lease.execution_id, lease.fencing_token),
         )
+        final_time = _transaction_time(now, clock)
+        _authorize(conn, lease.supervisor_id, lease.generation, token, final_time, stale_seconds)
+        if final_time >= lease.lease_until:
+            raise ExecutionLeaseLost("execution lease expired before release committed")
+        row = conn.execute("SELECT execution_id,fencing_token,supervisor_generation,lease_until FROM execution_lease_heads WHERE supervisor_id=?",
+                           (lease.supervisor_id,)).fetchone()
+        run = conn.execute("SELECT state,supervisor_generation FROM execution_lease_runs WHERE execution_id=?",
+                           (lease.execution_id,)).fetchone()
+        if (row is None or row[0] != lease.execution_id or row[1] != lease.fencing_token
+                or row[2] != lease.generation or row[3] != timestamp
+                or run is None or run[0] != "released" or run[1] != lease.generation):
+            raise ExecutionLeaseLost("execution lease release changed before commit")
 
 
 def assert_current(
@@ -301,6 +331,28 @@ def _validate_time(value: float | None) -> float:
     if type(result) not in (int, float) or not math.isfinite(result):
         raise ValueError("now must be a finite Unix timestamp")
     return float(result)
+
+
+def _validate_clock(clock) -> None:
+    if clock is not None and not callable(clock):
+        raise ValueError("clock must be callable")
+
+
+def _transaction_time(now: float | None, clock) -> float:
+    """Sample production clocks after BEGIN IMMEDIATE; numeric overrides are for deterministic tests."""
+    return _validate_time(clock() if clock is not None else now)
+
+
+def _validate_deadline(deadline_monotonic, monotonic) -> None:
+    if deadline_monotonic is not None:
+        if (type(deadline_monotonic) not in (int, float) or not math.isfinite(deadline_monotonic)
+                or not callable(monotonic)):
+            raise ValueError("a finite monotonic deadline and clock are required")
+
+
+def _check_deadline(deadline_monotonic, monotonic) -> None:
+    if deadline_monotonic is not None and monotonic() >= deadline_monotonic:
+        raise TimeoutError("invocation deadline expired during lease acquisition")
 
 
 def _validate_lease(lease: ExecutionLease) -> None:

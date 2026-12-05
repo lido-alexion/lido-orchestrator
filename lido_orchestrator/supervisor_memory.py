@@ -10,9 +10,10 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import sqlite3
 import time
-from typing import Any
+from typing import Any, Callable
 from .execution_lease import ExecutionLease, assert_current
 
 CONTRACT_VERSION = 1
@@ -120,9 +121,26 @@ def _fence(conn: sqlite3.Connection, supervisor_id: str, generation: int, token:
     return f"{lease.execution_id}:{lease.fencing_token}"
 
 
+def _transaction_time(now: float | None, clock: Callable[[], float] | None = None) -> float:
+    """Numeric overrides preserve deterministic fixtures; production samples after BEGIN."""
+    if clock is not None and not callable(clock):
+        raise ValueError("clock must be callable")
+    value = clock() if clock is not None else (time.time() if now is None else now)
+    if type(value) not in (int, float) or not math.isfinite(value):
+        raise ValueError("supervisor memory clock must be a finite Unix timestamp")
+    return float(value)
+
+
+def _recheck(conn, supervisor_id, generation, token, lease, *, now, clock, stale_seconds):
+    timestamp = _transaction_time(now, clock)
+    _authorize(conn, supervisor_id, generation, token, timestamp, stale_seconds)
+    _fence(conn, supervisor_id, generation, token, lease, timestamp, stale_seconds)
+
+
 def put_bootstrap_contract(conn: sqlite3.Connection, supervisor_id: str, generation: int,
                            token: str, contract: dict[str, Any], *, lease: ExecutionLease,
                            now: float | None = None,
+                           clock: Callable[[], float] | None = None,
                            stale_seconds: int = 10_800) -> dict[str, Any]:
     """Create a permanent write-once contract, or confirm an identical retry."""
     if not isinstance(contract, dict):
@@ -141,12 +159,12 @@ def put_bootstrap_contract(conn: sqlite3.Connection, supervisor_id: str, generat
     digest = hashlib.sha256(raw).hexdigest()
     conn.execute("BEGIN IMMEDIATE")
     try:
-        owner = _authorize(conn, supervisor_id, generation, token, time.time() if now is None else now, stale_seconds)
+        timestamp = _transaction_time(now, clock)
+        owner = _authorize(conn, supervisor_id, generation, token, timestamp, stale_seconds)
         if (contract["identity"]["supervisor_id"] != supervisor_id
                 or contract["identity"]["project_id"] != owner["project_id"]):
             raise ValueError("bootstrap identity must match the registered supervisor and project")
-        _fence(conn, supervisor_id, generation, token, lease,
-               time.time() if now is None else now, stale_seconds)
+        _fence(conn, supervisor_id, generation, token, lease, timestamp, stale_seconds)
         existing = conn.execute("SELECT * FROM supervisor_bootstrap_contracts WHERE supervisor_id=?", (supervisor_id,)).fetchone()
         if existing:
             if existing["contract_version"] != CONTRACT_VERSION or existing["contract_sha256"] != digest or existing["contract_json"] != encoded:
@@ -154,11 +172,12 @@ def put_bootstrap_contract(conn: sqlite3.Connection, supervisor_id: str, generat
             result = {"supervisor_id": supervisor_id, "contract_version": CONTRACT_VERSION,
                       "contract_sha256": digest, "created_generation": existing["created_generation"], "created": existing["created"]}
         else:
-            created = time.time() if now is None else now
+            created = timestamp
             conn.execute("INSERT INTO supervisor_bootstrap_contracts VALUES(?,?,?,?,?,?)",
                          (supervisor_id, CONTRACT_VERSION, encoded, digest, created, owner["generation"]))
             result = {"supervisor_id": supervisor_id, "contract_version": CONTRACT_VERSION,
                       "contract_sha256": digest, "created_generation": owner["generation"], "created": created}
+        _recheck(conn, supervisor_id, generation, token, lease, now=now, clock=clock, stale_seconds=stale_seconds)
         conn.execute("COMMIT")
         return result
     except Exception:
@@ -168,13 +187,14 @@ def put_bootstrap_contract(conn: sqlite3.Connection, supervisor_id: str, generat
 
 def get_bootstrap_contract(conn: sqlite3.Connection, supervisor_id: str, generation: int,
                            token: str, *, lease: ExecutionLease, now: float | None = None,
+                           clock: Callable[[], float] | None = None,
                            stale_seconds: int = 10_800) -> dict[str, Any] | None:
     """Return the permanent contract only to the currently authenticated owner."""
     conn.execute("BEGIN IMMEDIATE")
     try:
-        _authorize(conn, supervisor_id, generation, token, time.time() if now is None else now, stale_seconds)
-        _fence(conn, supervisor_id, generation, token, lease,
-               time.time() if now is None else now, stale_seconds)
+        timestamp = _transaction_time(now, clock)
+        _authorize(conn, supervisor_id, generation, token, timestamp, stale_seconds)
+        _fence(conn, supervisor_id, generation, token, lease, timestamp, stale_seconds)
         row = conn.execute("SELECT * FROM supervisor_bootstrap_contracts WHERE supervisor_id=?", (supervisor_id,)).fetchone()
         result = None
         if row:
@@ -185,6 +205,7 @@ def get_bootstrap_contract(conn: sqlite3.Connection, supervisor_id: str, generat
             result = {"contract_version": row["contract_version"], "contract": json.loads(row["contract_json"]),
                       "contract_sha256": row["contract_sha256"], "created_generation": row["created_generation"],
                       "created": row["created"]}
+        _recheck(conn, supervisor_id, generation, token, lease, now=now, clock=clock, stale_seconds=stale_seconds)
         conn.execute("COMMIT")
         return result
     except Exception:
@@ -195,7 +216,8 @@ def get_bootstrap_contract(conn: sqlite3.Connection, supervisor_id: str, generat
 def save_checkpoint(conn: sqlite3.Connection, supervisor_id: str, generation: int,
                     token: str, checkpoint: dict[str, Any], summary: str, *, lease: ExecutionLease,
                     expected_revision: int | None,
-                    now: float | None = None, stale_seconds: int = 10_800) -> dict[str, Any]:
+                    now: float | None = None, clock: Callable[[], float] | None = None,
+                    stale_seconds: int = 10_800) -> dict[str, Any]:
     """CAS-write a bounded checkpoint and summary for an authenticated execution."""
     if not isinstance(checkpoint, dict): raise ValueError("checkpoint must be an object")
     encoded, raw = _json_bytes(checkpoint, MAX_CHECKPOINT_BYTES, "checkpoint")
@@ -206,21 +228,22 @@ def save_checkpoint(conn: sqlite3.Connection, supervisor_id: str, generation: in
     digest = hashlib.sha256(raw).hexdigest()
     conn.execute("BEGIN IMMEDIATE")
     try:
-        _authorize(conn, supervisor_id, generation, token, time.time() if now is None else now, stale_seconds)
-        execution_fence = _fence(conn, supervisor_id, generation, token, lease,
-                                 time.time() if now is None else now, stale_seconds)
+        timestamp = _transaction_time(now, clock)
+        _authorize(conn, supervisor_id, generation, token, timestamp, stale_seconds)
+        execution_fence = _fence(conn, supervisor_id, generation, token, lease, timestamp, stale_seconds)
         prior = conn.execute("SELECT revision FROM supervisor_checkpoints WHERE supervisor_id=?", (supervisor_id,)).fetchone()
         current = prior["revision"] if prior else None
         if current != expected_revision:
             raise ValueError("checkpoint revision conflict")
         revision = (current or 0) + 1
-        updated = time.time() if now is None else now
+        updated = timestamp
         conn.execute("""INSERT INTO supervisor_checkpoints VALUES(?,?,?,?,?,?,?,?,?)
           ON CONFLICT(supervisor_id) DO UPDATE SET checkpoint_version=excluded.checkpoint_version,
           revision=excluded.revision,generation=excluded.generation,execution_fence=excluded.execution_fence,
           checkpoint_json=excluded.checkpoint_json,checkpoint_sha256=excluded.checkpoint_sha256,
           summary=excluded.summary,updated=excluded.updated""",
           (supervisor_id, CHECKPOINT_VERSION, revision, generation, execution_fence, encoded, digest, summary, updated))
+        _recheck(conn, supervisor_id, generation, token, lease, now=now, clock=clock, stale_seconds=stale_seconds)
         conn.execute("COMMIT")
         return {"checkpoint_version": CHECKPOINT_VERSION, "revision": revision, "generation": generation,
                 "checkpoint_sha256": digest, "updated": updated}
@@ -231,12 +254,13 @@ def save_checkpoint(conn: sqlite3.Connection, supervisor_id: str, generation: in
 
 def get_checkpoint(conn: sqlite3.Connection, supervisor_id: str, generation: int,
                    token: str, *, lease: ExecutionLease,
-                   now: float | None = None, stale_seconds: int = 10_800) -> dict[str, Any] | None:
+                   now: float | None = None, clock: Callable[[], float] | None = None,
+                   stale_seconds: int = 10_800) -> dict[str, Any] | None:
     conn.execute("BEGIN IMMEDIATE")
     try:
-        _authorize(conn, supervisor_id, generation, token, time.time() if now is None else now, stale_seconds)
-        execution_fence = _fence(conn, supervisor_id, generation, token, lease,
-                                 time.time() if now is None else now, stale_seconds)
+        timestamp = _transaction_time(now, clock)
+        _authorize(conn, supervisor_id, generation, token, timestamp, stale_seconds)
+        execution_fence = _fence(conn, supervisor_id, generation, token, lease, timestamp, stale_seconds)
         row = conn.execute("SELECT * FROM supervisor_checkpoints WHERE supervisor_id=?", (supervisor_id,)).fetchone()
         result = None
         if row:
@@ -249,6 +273,7 @@ def get_checkpoint(conn: sqlite3.Connection, supervisor_id: str, generation: int
                       "generation": row["generation"], "execution_fence": row["execution_fence"],
                       "checkpoint": json.loads(row["checkpoint_json"]), "summary": row["summary"],
                       "checkpoint_sha256": row["checkpoint_sha256"], "updated": row["updated"]}
+        _recheck(conn, supervisor_id, generation, token, lease, now=now, clock=clock, stale_seconds=stale_seconds)
         conn.execute("COMMIT")
         return result
     except Exception:
@@ -259,6 +284,7 @@ def get_checkpoint(conn: sqlite3.Connection, supervisor_id: str, generation: int
 def append_journal(conn: sqlite3.Connection, supervisor_id: str, generation: int,
                    token: str, entry: dict[str, Any], *, lease: ExecutionLease,
                    now: float | None = None,
+                   clock: Callable[[], float] | None = None,
                    stale_seconds: int = 10_800) -> dict[str, Any]:
     """Append one bounded journal fact. Rows cannot be changed or deleted."""
     if not isinstance(entry, dict): raise ValueError("journal entry must be an object")
@@ -266,15 +292,16 @@ def append_journal(conn: sqlite3.Connection, supervisor_id: str, generation: int
     digest = hashlib.sha256(raw).hexdigest()
     conn.execute("BEGIN IMMEDIATE")
     try:
-        _authorize(conn, supervisor_id, generation, token, time.time() if now is None else now, stale_seconds)
-        execution_fence = _fence(conn, supervisor_id, generation, token, lease,
-                                 time.time() if now is None else now, stale_seconds)
+        timestamp = _transaction_time(now, clock)
+        _authorize(conn, supervisor_id, generation, token, timestamp, stale_seconds)
+        execution_fence = _fence(conn, supervisor_id, generation, token, lease, timestamp, stale_seconds)
         count = conn.execute("SELECT COUNT(*) FROM supervisor_journal WHERE supervisor_id=?", (supervisor_id,)).fetchone()[0]
         if count >= MAX_JOURNAL_ENTRIES: raise ValueError("journal capacity reached; preserve and review before any migration")
         sequence = conn.execute("SELECT COALESCE(MAX(sequence),0)+1 FROM supervisor_journal WHERE supervisor_id=?", (supervisor_id,)).fetchone()[0]
-        created = time.time() if now is None else now
+        created = timestamp
         conn.execute("INSERT INTO supervisor_journal VALUES(?,?,?,?,?,?,?)",
                      (supervisor_id, sequence, generation, execution_fence, encoded, digest, created))
+        _recheck(conn, supervisor_id, generation, token, lease, now=now, clock=clock, stale_seconds=stale_seconds)
         conn.execute("COMMIT")
         return {"sequence": sequence, "generation": generation, "entry_sha256": digest, "created": created}
     except Exception:
@@ -285,14 +312,15 @@ def append_journal(conn: sqlite3.Connection, supervisor_id: str, generation: int
 def read_journal(conn: sqlite3.Connection, supervisor_id: str, generation: int,
                  token: str, *, lease: ExecutionLease,
                  after_sequence: int = 0, limit: int = 100, now: float | None = None,
+                 clock: Callable[[], float] | None = None,
                  stale_seconds: int = 10_800) -> list[dict[str, Any]]:
     if type(after_sequence) is not int or after_sequence < 0 or type(limit) is not int or not 1 <= limit <= 500:
         raise ValueError("invalid journal page")
     conn.execute("BEGIN IMMEDIATE")
     try:
-        _authorize(conn, supervisor_id, generation, token, time.time() if now is None else now, stale_seconds)
-        execution_fence = _fence(conn, supervisor_id, generation, token, lease,
-                                 time.time() if now is None else now, stale_seconds)
+        timestamp = _transaction_time(now, clock)
+        _authorize(conn, supervisor_id, generation, token, timestamp, stale_seconds)
+        execution_fence = _fence(conn, supervisor_id, generation, token, lease, timestamp, stale_seconds)
         rows = conn.execute("SELECT * FROM supervisor_journal WHERE supervisor_id=? AND sequence>? ORDER BY sequence LIMIT ?",
                             (supervisor_id, after_sequence, limit)).fetchall()
         result = []
@@ -303,6 +331,7 @@ def read_journal(conn: sqlite3.Connection, supervisor_id: str, generation: int,
             result.append({"sequence": row["sequence"], "generation": row["generation"],
                            "execution_fence": row["execution_fence"], "entry": json.loads(row["entry_json"]),
                            "entry_sha256": row["entry_sha256"], "created": row["created"]})
+        _recheck(conn, supervisor_id, generation, token, lease, now=now, clock=clock, stale_seconds=stale_seconds)
         conn.execute("COMMIT")
         return result
     except Exception:
