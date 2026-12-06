@@ -13,7 +13,7 @@ import re
 from urllib.parse import unquote, urlsplit
 from pathlib import Path
 from typing import Any, Protocol
-from . import execution_lease, process_observation, resource_cleanup, supervisor_memory, supervisor_operations
+from . import execution_lease, process_observation, resource_cleanup, supervisor_memory, supervisor_operations, supervisor_pool
 
 
 class WorkerAdapter(Protocol):
@@ -79,6 +79,7 @@ class Engine:
         execution_lease.initialize(self.db)
         supervisor_memory.initialize(self.db)
         supervisor_operations.initialize(self.db)
+        supervisor_pool.initialize(self.db)
 
     def close(self): self.db.close()
 

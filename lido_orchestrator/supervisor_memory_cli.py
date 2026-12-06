@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .engine import Engine
-from . import execution_lease, supervisor_memory
+from . import execution_lease, supervisor_memory, supervisor_pool
 
 MAX_LEASE_JSON_BYTES = 2_048
 MAX_SUMMARY_FILE_BYTES = supervisor_memory.MAX_SUMMARY_CHARS * 4
@@ -136,6 +136,52 @@ def _parser() -> argparse.ArgumentParser:
     end = commands.add_parser("end", help="release this exact execution lease")
     identity(end)
     end.add_argument("--lease-file", required=True)
+
+    delegation = commands.add_parser("delegate", help="delegate one owned responsibility to another registered supervisor")
+    identity(delegation)
+    delegation.add_argument("--lease-file", required=True)
+    delegation.add_argument("--work-key", required=True)
+    delegation.add_argument("--delegate", required=True)
+    delegation.add_argument("--delegate-generation", required=True, type=int)
+
+    pool = commands.add_parser("pool", help="list eligible delegated work and shared checkpoints")
+    identity(pool)
+    pool.add_argument("--lease-file", required=True)
+    pool.add_argument("--limit", type=int, default=20)
+
+    pool_checkpoint = commands.add_parser("pool-checkpoint", help="CAS-write a shared delegated-work checkpoint")
+    identity(pool_checkpoint)
+    pool_checkpoint.add_argument("--lease-file", required=True)
+    pool_checkpoint.add_argument("--work-key", required=True)
+    pool_checkpoint.add_argument("--expected-revision", required=True)
+    pool_checkpoint.add_argument("--checkpoint-file", required=True)
+    pool_checkpoint.add_argument("--summary-file", required=True)
+
+    pool_revoke = commands.add_parser("pool-revoke", help="revoke a delegation owned by this supervisor")
+    identity(pool_revoke)
+    pool_revoke.add_argument("--lease-file", required=True)
+    pool_revoke.add_argument("--work-key", required=True)
+    pool_revoke.add_argument("--actor", required=True, help="trusted-local audit label")
+    pool_revoke.add_argument("--delegate", help="revoke only this exact delegate grant")
+    pool_revoke.add_argument("--delegate-generation", type=int,
+                              help="exact delegate generation; required with --delegate")
+
+    action_list = commands.add_parser("action-list", help="inspect action claims in one owned or delegated work key")
+    identity(action_list)
+    action_list.add_argument("--lease-file", required=True)
+    action_list.add_argument("--work-key", required=True)
+    action_list.add_argument("--limit", type=int, default=50)
+
+    for name, help_text in (("action-claim", "atomically claim one canonical action key"),
+                            ("action-renew", "renew this exact action claim for 30 minutes"),
+                            ("action-release", "persist a factual result and release this action claim")):
+        command = commands.add_parser(name, help=help_text)
+        identity(command)
+        command.add_argument("--lease-file", required=True)
+        command.add_argument("--work-key", required=True)
+        command.add_argument("--action-key", required=True)
+        if name == "action-release":
+            command.add_argument("--result-file", required=True)
     return parser
 
 
@@ -208,6 +254,54 @@ def _run(args: argparse.Namespace, token: str) -> dict[str, Any]:
             result = supervisor_memory.append_journal(
                 db, args.supervisor, args.generation, token, entry, lease=lease, stale_seconds=stale)
             return {"operation": "journal", **result}
+
+        if args.operation == "delegate":
+            result = supervisor_pool.delegate(db, args.supervisor, args.generation, token,
+                args.work_key, args.delegate, args.delegate_generation, lease=lease,
+                clock=engine.clock, stale_seconds=stale)
+            return {"operation": "delegate", **result}
+
+        if args.operation == "pool":
+            return {"operation": "pool", **supervisor_pool.pool(db, args.supervisor,
+                args.generation, token, lease=lease, limit=args.limit, clock=engine.clock,
+                stale_seconds=stale)}
+
+        if args.operation == "pool-checkpoint":
+            checkpoint = _read_json(args.checkpoint_file, supervisor_pool.MAX_CHECKPOINT_BYTES, "pool checkpoint")
+            summary_raw = _read_file(args.summary_file, supervisor_pool.MAX_SUMMARY_CHARS * 4, "pool summary")
+            result = supervisor_pool.save_checkpoint(db, args.supervisor, args.generation, token,
+                args.work_key, checkpoint, summary_raw.decode("utf-8"), lease=lease,
+                expected_revision=_revision(args.expected_revision), clock=engine.clock,
+                stale_seconds=stale)
+            return {"operation": "pool-checkpoint", **result}
+
+        if args.operation == "pool-revoke":
+            result = supervisor_pool.revoke(db, args.supervisor, args.generation, token,
+                args.work_key, lease=lease, actor=args.actor, delegate_id=args.delegate,
+                delegate_generation=args.delegate_generation, clock=engine.clock,
+                stale_seconds=stale)
+            return {"operation": "pool-revoke", **result}
+
+        if args.operation == "action-list":
+            result = supervisor_pool.action_list(db,args.supervisor,args.generation,token,
+                args.work_key,lease=lease,limit=args.limit,clock=engine.clock,stale_seconds=stale)
+            return {"operation":"action-list",**result}
+
+        if args.operation == "action-claim":
+            result = supervisor_pool.action_claim(db,args.supervisor,args.generation,token,
+                args.work_key,args.action_key,lease=lease,clock=engine.clock,stale_seconds=stale)
+            return {"operation":"action-claim",**result}
+
+        if args.operation == "action-renew":
+            result = supervisor_pool.action_renew(db,args.supervisor,args.generation,token,
+                args.work_key,args.action_key,lease=lease,clock=engine.clock,stale_seconds=stale)
+            return {"operation":"action-renew",**result}
+
+        if args.operation == "action-release":
+            result_file=_read_json(args.result_file,supervisor_pool.MAX_ACTION_RESULT_BYTES,"action result")
+            result = supervisor_pool.action_release(db,args.supervisor,args.generation,token,
+                args.work_key,args.action_key,result_file,lease=lease,clock=engine.clock,stale_seconds=stale)
+            return {"operation":"action-release",**result}
 
         if args.operation == "end":
             execution_lease.release(db, lease, token=token, stale_seconds=stale)

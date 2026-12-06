@@ -16,6 +16,56 @@ After assignment of new work, immediately use `supervisor responsibility SUPERVI
 
 Legacy backfill is staged: export the full `legacy_unmapped` list, have a trusted-local administrator use independent records to create a complete mapping for every listed supervisor (including an explicit empty array when review finds no assigned work), resolve all normalized collisions, then apply it atomically with `supervisor responsibility-backfill --actor OPERATOR --mapping JSON`. The JSON key set must exactly match the unmapped inventory. Any omitted/extra supervisor, malformed declaration, or collision rolls back the transaction. New Engine and CLI registrations and authenticated `add` claims are blocked until every unmapped legacy owner has a complete reviewed mapping. Do not infer an assignment from project association, worker labels, task history, prompts, or route messages. The additive registry migration runs at Engine startup, creates inventory rows only, and does not alter tokens, generations, tasks, approvals, or existing supervisor records. Reopening does not duplicate inventory rows. Before the first candidate startup, take a SQLite online backup using the [README rollback procedure](README.md#versioned-install-preflight-backup-and-rollback) and stop database writers until inventory review/backfill is complete. A rejected/incomplete backfill is transactionally rolled back; keep the inventory unmapped, correct the mapping, and retry. For code rollback, stop all writers and restore the pre-startup backup before running the previous version, because the previous version does not enforce the new responsibility gate. Restoring discards writes made since that backup; preserve/reconcile any post-backup tasks and events before restoring.
 
+### Epic 26 action-level claim protocol
+
+First confirm that the installed, accepted release supports these commands via
+`lido-memory --help`. Until rollout, retain existing exclusive ownership,
+worker and release fences; do not assume cross-owner grants or attempt an
+unsupported command. Keep the manual/hourly fallback.
+
+For an action on an owned or explicitly delegated work key, use the shared
+SQLite action claim before acting. The canonical key format is
+`WORK_KEY::action:STABLE_ACTION_ID`; the stable ID identifies one action
+occurrence and must not be changed to get around an occupied or expired claim.
+Before claiming, inspect current worker processes, persisted assignment and
+attempt records, GitHub issue/PR/check state, and applicable release locks.
+Use one agreed stable action ID for the actual occurrence (for example a
+review of an exact PR head SHA, or the launch of an exact approved task ID).
+Do not encode a supervisor name or a fresh timestamp into the ID to make it
+unique. Skip already covered actions and choose other authorized work.
+Every command authenticates the caller's own supervisor ID, generation, token,
+and current #19 execution lease. The work-key owner remains canonical, and
+the existing exact owner/delegate scope check still applies.
+
+```text
+lido-memory --db DB action-list --supervisor ID --generation N --lease-file LEASE --work-key KEY
+lido-memory --db DB action-claim --supervisor ID --generation N --lease-file LEASE --work-key KEY --action-key KEY::action:STABLE_ID
+lido-memory --db DB action-renew --supervisor ID --generation N --lease-file LEASE --work-key KEY --action-key KEY::action:STABLE_ID
+lido-memory --db DB action-release --supervisor ID --generation N --lease-file LEASE --work-key KEY --action-key KEY::action:STABLE_ID --result-file RESULT.json
+```
+
+Inspect `action-list` to see the current claim actor, generation, start,
+activity, expiry, state, and persisted result for that exact work key. Then
+call `action-claim` atomically and proceed only when its JSON says
+`"claimed": true`. `claimed: false` with `active`, `released`, or
+`needs_review` means skip the action. This check handles races after the list.
+Renew only the current actor's unexpired claim; each successful renew sets
+last activity and expiry to 30 minutes from now. Before another action or
+waiting on an external step, renew using a fresh valid #19 lease when needed.
+Persist a factual result with outcome `completed`, `not_started`, or `failed`
+using `action-release`; only `released: true` confirms the durable write. A
+released key is terminal and cannot be claimed again.
+
+Expiry is not evidence that an action stopped. An expired claim becomes
+`needs_review`; renewal and release then fail closed, and no caller may reclaim
+that key. Independently inspect the actual prior outcome and process using the
+existing task/attempt, dispatch, process-observation, or release-operation
+fences that govern the action. Ambiguous work is never replayed. A new action
+key is allowed only for a separately authorized successor after evidence
+establishes the prior action did not occur; changing the key alone is not
+authorization. Claim records coordinate scoped supervisors only: they do not
+approve, dispatch, create provider authority, or replace any existing fence.
+
 Takeover does not re-enable recipient bindings. Inactive/orphaned reaping disables them; an explicitly unbound recipient remains disabled after takeover until a trusted-local operator binds it again. SMTP claims are restricted to the configured exact recipient, events owned by that active supervisor generation, and supervisor-notifiable event types. Unscoped tasks and events for another supervisor are not sent. Comment claims require their original exact recipient binding and an active target generation; immediately before SMTP, the adapter rechecks emergency stop, current generation, canonical issue owner, and recipient route for comments, and emergency stop, current generation, and recipient route for worker events. SMTP remains an external side effect and cannot be transactionally coupled with a remote mail server; a stop or lifecycle change after the final local check cannot recall a send already in flight.
 
 No mailbox reader, event listener, or automatic recovery worker is included in the public package. Event routing handles authoritative local events but does not approve or dispatch tasks. The worker association is a label, not proof of worker authentication or execution.

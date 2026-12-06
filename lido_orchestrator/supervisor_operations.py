@@ -16,6 +16,7 @@ from typing import Any, Callable
 from . import supervisor_memory
 from . import execution_lease
 from . import process_observation
+from . import supervisor_pool
 
 MAX_OBLIGATIONS = 500
 MAX_RESOURCES = 500
@@ -503,9 +504,11 @@ def link_task_to_responsibility(conn: sqlite3.Connection, supervisor_id: str, ge
           FROM responsibility_owners o JOIN responsibilities r ON r.work_key=o.work_key
             AND r.supervisor_id=o.supervisor_id AND r.generation=o.generation
           JOIN supervisors s ON s.id=o.supervisor_id WHERE o.work_key=?""", (work_key,)).fetchone()
-        if (owner is None or owner["supervisor_id"] != supervisor_id or owner["generation"] != generation
-                or owner["current_generation"] != generation):
-            raise ValueError("work key is not an exact current-generation responsibility")
+        if (owner is None or owner["current_generation"] != owner["generation"]
+                or not supervisor_pool.actor_has_scope(conn, supervisor_id, generation,
+                    owner["supervisor_id"], owner["generation"], work_key,
+                    now=timestamp, stale_seconds=stale_seconds)):
+            raise ValueError("work key is not an exact current-generation responsibility owned by or explicitly delegated to this supervisor")
         task = conn.execute("SELECT project_id,status,attempts,supervisor_id FROM tasks WHERE id=?", (task_id,)).fetchone()
         if (task is None or task["project_id"] != owner["project_id"] or task["status"] != "ready"
                 or task["attempts"] != 0 or task["supervisor_id"] is not None
@@ -521,24 +524,28 @@ def link_task_to_responsibility(conn: sqlite3.Connection, supervisor_id: str, ge
         prior = conn.execute("SELECT work_key,supervisor_id,generation FROM supervisor_task_work_links WHERE task_id=?",
                              (task_id,)).fetchone()
         if prior is not None:
-            if tuple(prior) == (work_key, supervisor_id, generation):
+            if tuple(prior) == (work_key, owner["supervisor_id"], owner["generation"]):
                 _recheck_write_fence(conn, supervisor_id, generation, token, lease,
                     now=now, clock=clock, stale_seconds=stale_seconds)
                 conn.execute("COMMIT")
-                return {"task_id":task_id,"work_key":work_key,"linked":False,"idempotent":True}
+                return {"task_id":task_id,"work_key":work_key,"linked":False,"idempotent":True,
+                        "owner":owner["supervisor_id"],"linked_by":supervisor_id}
             raise ValueError("task already has an immutable work linkage")
         attestation = conn.execute("SELECT work_key,supervisor_id,generation FROM task_work_submission_attestations WHERE task_id=?",
                                    (task_id,)).fetchone()
-        if (attestation is None or tuple(attestation) != (work_key, supervisor_id, generation)):
+        if (attestation is None or tuple(attestation) !=
+                (work_key, owner["supervisor_id"], owner["generation"])):
             raise ValueError("task submission lacks a matching trusted-local responsibility attestation")
         if conn.execute("SELECT count(*) FROM supervisor_task_work_links").fetchone()[0] >= MAX_DURABLE_WORK_LINKS:
             raise ValueError("durable task/work link capacity reached; preserve records and review")
         conn.execute("INSERT INTO supervisor_task_work_links VALUES(?,?,?,?,?,?)",
-                     (task_id,work_key,supervisor_id,generation,timestamp,fence))
+                     (task_id,work_key,owner["supervisor_id"],owner["generation"],timestamp,fence))
         _recheck_write_fence(conn, supervisor_id, generation, token, lease,
             now=now, clock=clock, stale_seconds=stale_seconds)
         conn.execute("COMMIT")
-        return {"task_id":task_id,"work_key":work_key,"linked":True,"idempotent":False}
+        return {"task_id":task_id,"work_key":work_key,"linked":True,"idempotent":False,
+                "owner":owner["supervisor_id"],"owner_generation":owner["generation"],
+                "linked_by":supervisor_id,"linked_by_generation":generation}
     except Exception:
         if conn.in_transaction:
             conn.execute("ROLLBACK")
