@@ -6,6 +6,7 @@ import hashlib
 import json
 import subprocess
 import sys
+import time
 
 from lido_orchestrator.release_coordinator import ReleaseCoordinator
 
@@ -17,6 +18,60 @@ from lido_orchestrator.engine import Engine
 from lido_orchestrator.provider_contract import (ReleaseExpectation, FixtureGitHubAdapter,
     FixtureCIBoundary, FixtureProductionAcceptanceBoundary)
 from lido_orchestrator.provider_observation import FixtureObservationTransport
+from lido_orchestrator.release_evidence import digest as evidence_digest
+
+
+class _GovernedActivationFixture:
+    """Disposable verifier backed by explicit fixture source records."""
+    def __init__(self):
+        self.policy = None
+        self.records = {}
+        self.qas = {}
+        self.check_source_available = True
+
+    def verify_policy(self, *, policy, requirements, stored_sha256):
+        return (self.policy is not None and policy.get("project_id") == self.policy["project_id"]
+                and policy.get("version") == self.policy["version"]
+                and stored_sha256 == self.policy["sha256"] == evidence_digest(requirements)
+                and requirements == self.policy["requirements"])
+
+    def verify_evidence(self, *, record, stored_sha256):
+        expected = self.records.get(record.get("record_id"))
+        return expected == record and stored_sha256 == evidence_digest(expected) if expected else False
+
+    def verify_artifact(self, *, artifact, candidate, policy, evidence_sha256):
+        return (candidate == self.policy["candidate"]
+                and policy == {"version": self.policy["version"], "sha256": self.policy["sha256"]}
+                and artifact.get("sha256") == self.policy["artifact_sha256"]
+                and artifact.get("id") in self.policy["artifact_ids"]
+                and len(evidence_sha256) == 64)
+
+    def verify_check_source(self, *, provider, candidate, policy, evidence_sha256):
+        return (self.check_source_available and candidate == self.policy["candidate"]
+                and policy == {"version": self.policy["version"], "sha256": self.policy["sha256"]}
+                and provider == self.policy["provider"] and len(evidence_sha256) == 64)
+
+    def verify_accepted_qa(self, *, qa, record):
+        expected = self.qas.get(record["reviewer"]["request_id"])
+        return (expected is not None and qa["state"] == "accepted"
+                and {key: qa[key] for key in expected} == expected
+                and record["reviewer"]["role"] == expected["owner"])
+
+    def verify_execution(self, *, row, result, proof):
+        return proof == {"fixture": "execution", "request_id": row["request_id"],
+                        "result_sha256": evidence_digest(result)}
+
+    def verify_reviewer(self, *, row, result, proof):
+        return proof == {"fixture": "reviewer", "request_id": row["request_id"],
+                        "result_sha256": evidence_digest(result)}
+
+    def verify_liveness(self, **_): return True
+    def verify_progress(self, **_): return True
+    def verify_applicability(self, **_): return False
+    def verify_promotion_authorization(self, **_): return False
+    def verify_synthetic_consumption_intent(self, **_): return False
+    def verify_synthetic_consumption_result(self, **_): return False
+    def verify_recovery(self, **_): return False
 
 
 class ReleaseCoordinatorTests(unittest.TestCase):
@@ -167,6 +222,13 @@ class ReleaseCoordinatorTests(unittest.TestCase):
             domains = sorted(set(domains) | {d for d in p["domains"] if d.startswith("repository:fixture/")})
         return self.rc.claim(owner, domains, generation=generation, token=token)
 
+    def cause_owner(self, item, owner):
+        project = json.loads(self.db.execute("SELECT payload FROM release_items WHERE id=?", (item,)).fetchone()[0])["project_id"]
+        token = owner + "-token"
+        self.engine.register_supervisor(owner, project, "fixture-worker", token_hash=hashlib.sha256(token.encode()).hexdigest(), responsibilities=_fixture_responsibility(project, owner))
+        self.tokens[owner] = token
+        return {"owner": owner, "token": token}
+
     def external_intent(self, item, owner, generation, operation, request):
         request = {"head_sha": "b"*40, "target_sha": "a"*40, **request}
         return self.rc.create_external_intent(item, owner, generation, operation, request, token=self.tokens[owner])
@@ -218,6 +280,359 @@ class ReleaseCoordinatorTests(unittest.TestCase):
         token="fifo-token"; owner="fifo-owner"
         self.engine.register_supervisor(owner,project,"worker",token_hash=hashlib.sha256(token.encode()).hexdigest(),responsibilities=_fixture_responsibility(project,owner))
         self.assertEqual(first,self.rc.claim(owner,domains,token=token))
+
+    def test_ordered_typed_batch_identity_is_immutable_and_conflicts_fail_closed(self):
+        project="batch-identity-project"; domains=["repository:org/batch"]
+        self.engine.register_project(project,self.tmp.name)
+        self.rc.set_project_policy(project,version="v1",domains=domains,actor="fixture")
+        members=[{"type":"pull_request","identity":"org/batch#12","head_sha":"d"*40},
+                 {"type":"commit","identity":"b"*40,"authorization":{"type":"direct_commit","reference":"operator-record-7"}},
+                 {"type":"pull_request","identity":"org/batch#13","head_sha":"c"*40},
+                 {"type":"commit","identity":"c"*40,"authorization":{"type":"revert","reference":"change-99"}}]
+        payload={"project_id":project,"domains":domains,"identity_members":members,"head_sha":"d"*40,"target_sha":"a"*40}
+        item=self.rc.enqueue("batch-set",payload)
+        stored=self.db.execute("SELECT member_type,identity,authorization FROM release_identity_members WHERE item_id=? ORDER BY ordinal",(item,)).fetchall()
+        self.assertEqual([("pull_request","org/batch#12",None),("commit","b"*40,'{"reference":"operator-record-7","type":"direct_commit"}'),
+                          ("pull_request","org/batch#13",None),("commit","c"*40,'{"reference":"change-99","type":"revert"}')],
+                         [tuple(r) for r in stored])
+        with self.assertRaisesRegex(sqlite3.IntegrityError,"immutable"):
+            self.db.execute("UPDATE release_identity_members SET identity='org/batch#14' WHERE item_id=? AND ordinal=0",(item,))
+        reversed_payload={**payload,"identity_members":list(reversed(members))}
+        with self.assertRaisesRegex(ValueError,"different request|already has release work|conflict|first PR member"):
+            self.rc.enqueue("batch-set",reversed_payload)
+        duplicate=[members[0],members[0]]
+        with self.assertRaisesRegex(ValueError,"duplicate"):
+            self.rc.enqueue("batch-duplicate",{**payload,"identity_members":duplicate})
+        unauthorized=[members[0],{"type":"commit","identity":"e"*40}]
+        with self.assertRaisesRegex(ValueError,"explicit"):
+            self.rc.enqueue("batch-unauthorized",{**payload,"identity_members":unauthorized})
+        conflict=[{"type":"pull_request","identity":"org/batch#14"},members[1]]
+        with self.assertRaisesRegex(ValueError,"different work"):
+            self.rc.enqueue("batch-commit-conflict",{**payload,"identity_members":conflict})
+        changed_second_head=[*members]
+        changed_second_head[2]={**members[2],"head_sha":"e"*40}
+        with self.assertRaisesRegex(ValueError,"different request|already has release work|conflict"):
+            self.rc.enqueue("batch-set",{**payload,"identity_members":changed_second_head})
+
+    def test_legacy_single_pr_membership_backfills_without_inventing_commits(self):
+        item=self.enqueue("legacy-member-backfill","repository:org/legacy-member-backfill")
+        self.db.execute("DROP TABLE release_identity_members")
+        restarted=ReleaseCoordinator(self.db,enabled=True,supervisor_engine=self.engine)
+        members=self.db.execute("SELECT member_type,identity,authorization FROM release_identity_members WHERE item_id=? ORDER BY ordinal",(item,)).fetchall()
+        self.assertEqual([("pull_request",json.loads(self.db.execute("SELECT payload FROM release_items WHERE id=?",(item,)).fetchone()[0])["pr_identity"],None)],
+                         [tuple(r) for r in members])
+        self.assertEqual(1,self.db.execute("SELECT COUNT(*) FROM release_identity_members WHERE item_id=?",(item,)).fetchone()[0])
+
+    def test_predecessor_batch_shape_without_member_head_replays_unchanged(self):
+        project="legacy-batch-shape"; domains=["repository:org/legacy-batch-shape"]
+        self.engine.register_project(project,self.tmp.name)
+        self.rc.set_project_policy(project,version="v1",domains=domains,actor="fixture")
+        payload={"project_id":project,"domains":domains,"identity_members":[{"type":"pull_request","identity":"org/legacy-batch-shape#4"}],
+            "head_sha":"b"*40,"target_sha":"a"*40}
+        first=self.rc.enqueue("legacy-batch-shape-key",payload)
+        replay=self.rc.enqueue("legacy-batch-shape-key",payload)
+        self.assertEqual(first,replay)
+
+    def test_multi_pr_missing_head_sha_is_a_controlled_admission_error(self):
+        project="malformed-multi-pr"; domains=["repository:org/multi-a","repository:org/multi-b"]
+        self.engine.register_project(project,self.tmp.name)
+        self.rc.set_project_policy(project,version="v1",domains=domains,actor="fixture")
+        payload={"project_id":project,"domains":domains,"identity_members":[
+            {"type":"pull_request","identity":"org/multi-a#1","head_sha":"b"*40},
+            {"type":"pull_request","identity":"org/multi-b#2"}],"head_sha":"b"*40,"target_sha":"a"*40}
+        with self.assertRaisesRegex(ValueError,"every PR in a multi-member batch requires an exact head_sha"):
+            self.rc.enqueue("malformed-multi-pr",payload)
+        self.assertEqual(0,self.db.execute("SELECT COUNT(*) FROM release_items WHERE idempotency_key='malformed-multi-pr'").fetchone()[0])
+
+    def test_schedule_cause_rejects_stale_timeout_suspension_and_takeover_without_writes(self):
+        now=[time.time()]
+        self.rc.clock=lambda:now[0]
+        self.engine.clock=lambda:now[0]
+        self.engine.supervisor_stale_seconds=20000
+        def claimed(key,owner):
+            item=self.enqueue(key,"repository:org/"+key)
+            self.assertEqual(item,self.claim(owner,["repository:org/"+key]))
+            return item,owner+"-token"
+        def receipt_state():
+            return tuple(self.db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                         for table in ("release_schedule_candidates","release_schedule_cause_receipts","release_audit"))
+        # Item heartbeat freshness has its own 900 second fence.
+        item,token=claimed("cause-stale-attempt","cause-stale-owner")
+        before=receipt_state()
+        now[0]+=901
+        with self.assertRaisesRegex(ValueError,"stale or timed-out"):
+            self.rc.record_schedule_cause(item,1,1,owner="cause-stale-owner",token=token,cause_type="manual",cause_id="stale")
+        self.assertEqual(before,receipt_state())
+
+        # A fresh supervisor heartbeat cannot make an attempt past its absolute deadline eligible.
+        item,token=claimed("cause-timeout-attempt","cause-timeout-owner")
+        self.engine.supervisor_heartbeat("cause-timeout-owner",token=token,generation=1)
+        now[0]+=10801
+        self.db.execute("UPDATE release_items SET intent_at=?,heartbeat=? WHERE id=?",(now[0]-10801,now[0],item))
+        before=receipt_state()
+        with self.assertRaisesRegex(ValueError,"stale or timed-out"):
+            self.rc.record_schedule_cause(item,1,1,owner="cause-timeout-owner",token=token,cause_type="manual",cause_id="timeout")
+        self.assertEqual(before,receipt_state())
+
+        item,token=claimed("cause-suspended","cause-suspended-owner")
+        self.engine.supervisor_lifecycle("cause-suspended-owner",action="suspend",actor="fixture")
+        before=receipt_state()
+        with self.assertRaisesRegex(ValueError,"current authenticated supervisor generation"):
+            self.rc.record_schedule_cause(item,1,1,owner="cause-suspended-owner",token=token,cause_type="manual",cause_id="suspended")
+        self.assertEqual(before,receipt_state())
+
+        item,token=claimed("cause-takeover","cause-takeover-owner")
+        new_token="new-current-generation-token"
+        now[0]+=self.engine.supervisor_stale_seconds+1
+        self.engine.supervisor_lifecycle("cause-takeover-owner",action="takeover",actor="fixture",
+            token_hash=hashlib.sha256(new_token.encode()).hexdigest())
+        before=receipt_state()
+        with self.assertRaisesRegex(ValueError,"current authenticated supervisor generation"):
+            self.rc.record_schedule_cause(item,1,1,owner="cause-takeover-owner",token=token,cause_type="manual",cause_id="old-generation")
+        self.assertEqual(before,receipt_state())
+        self.assertEqual(2,self.engine.supervisor_status("cause-takeover-owner")["generation"])
+
+    def test_schedule_cause_receipts_converge_replay_and_survive_restart(self):
+        item=self.enqueue("cause-receipt","repository:org/cause-receipt")
+        auth=self.cause_owner(item,"cause-receipt-owner")
+        threshold=self.rc.record_schedule_cause(item,0,1,**auth,cause_type="threshold",cause_id="check-42")
+        daily=self.rc.record_schedule_cause(item,0,1,**auth,cause_type="daily",cause_id="2026-12-04")
+        manual=self.rc.record_schedule_cause(item,0,1,**auth,cause_type="manual",cause_id="operator-request-1")
+        self.assertTrue(threshold["candidate_created"])
+        self.assertTrue(daily["candidate_attempt_deduplicated"])
+        self.assertEqual(threshold["identity_sha256"],daily["identity_sha256"])
+        self.assertEqual(threshold["identity_sha256"],manual["identity_sha256"])
+        replay=self.rc.record_schedule_cause(item,0,1,**auth,cause_type="daily",cause_id="2026-12-04")
+        self.assertTrue(replay["duplicate_cause"])
+        self.assertFalse(replay["merge_authorized"])
+        self.assertEqual(3,self.db.execute("SELECT COUNT(*) FROM release_schedule_cause_receipts WHERE item_id=? AND attempt=0",(item,)).fetchone()[0])
+        with self.assertRaisesRegex(ValueError,"stale"):
+            self.rc.record_schedule_cause(item,1,1,**auth,cause_type="manual",cause_id="stale")
+        reopened_db=sqlite3.connect(self.path,isolation_level=None,timeout=10)
+        restarted=ReleaseCoordinator(reopened_db,enabled=True,supervisor_engine=self.engine)
+        recovered=restarted.record_schedule_cause(item,0,1,**auth,cause_type="threshold",cause_id="check-42")
+        self.assertTrue(recovered["duplicate_cause"])
+        self.assertEqual(1,reopened_db.execute("SELECT COUNT(*) FROM release_schedule_candidates WHERE item_id=? AND attempt=0",(item,)).fetchone()[0])
+        reopened_db.close()
+
+    def test_schedule_causes_respect_hold_and_emergency_stop(self):
+        held=self.enqueue("cause-held","repository:org/cause-held",hold_reason="operator hold")
+        held_auth=self.cause_owner(held,"cause-held-owner")
+        with self.assertRaisesRegex(ValueError,"held, review"):
+            self.rc.record_schedule_cause(held,0,1,**held_auth,cause_type="manual",cause_id="blocked")
+        queued=self.enqueue("cause-stopped","repository:org/cause-stopped")
+        queued_auth=self.cause_owner(queued,"cause-stopped-owner")
+        self.db.execute("UPDATE control SET value='1' WHERE key='emergency_stop'")
+        with self.assertRaisesRegex(ValueError,"emergency stop"):
+            self.rc.record_schedule_cause(queued,0,1,**queued_auth,cause_type="threshold",cause_id="blocked-by-stop")
+        self.assertEqual(0,self.db.execute("SELECT COUNT(*) FROM release_schedule_cause_receipts").fetchone()[0])
+
+    def test_disabled_mode_rejects_schedule_cause_receipts_without_mutation(self):
+        item=self.enqueue("cause-disabled","repository:org/cause-disabled")
+        disabled=ReleaseCoordinator(self.db,enabled=False,supervisor_engine=self.engine)
+        with self.assertRaisesRegex(ValueError,"shadow enablement"):
+            disabled.record_schedule_cause(item,0,1,cause_type="manual",cause_id="offline-request")
+        self.assertEqual(0,self.db.execute("SELECT COUNT(*) FROM release_schedule_candidates WHERE item_id=?",(item,)).fetchone()[0])
+        self.assertEqual(0,self.db.execute("SELECT COUNT(*) FROM release_schedule_cause_receipts WHERE item_id=?",(item,)).fetchone()[0])
+
+    def test_frozen_snapshot_records_squash_merge_provenance_without_pr_merge_gate(self):
+        key="frozen-squash-snapshot"; repo="org/frozen-squash-snapshot"
+        pr_identity=repo+"#"+str(sum(ord(c) for c in key)+1)
+        second_pr=repo+"#"+str(sum(ord(c) for c in key)+2)
+        item=self.enqueue(key,"repository:"+repo,identity_members=[{"type":"pull_request","identity":pr_identity,"head_sha":"b"*40},
+            {"type":"pull_request","identity":second_pr,"head_sha":"f"*40}])
+        owner="frozen-snapshot-owner"; self.claim(owner,["repository:"+repo])
+        original=[{"type":"pull_request","identity":pr_identity,"source_sha":"b"*40},
+            {"type":"pull_request","identity":second_pr,"source_sha":"f"*40}]
+        snapshot={"type":"frozen_verification_snapshot","verification_sha":"c"*40,"original_members":original,
+            "checkpoint":{"status":"accepted","checkpoint_sha":"d"*40,"evidence_id":"accepted-checkpoint-77","included_members":original},
+            "ancestry":{"status":"verified","evidence_id":"ancestry-proof-91","ancestor_sha":"d"*40,
+                "descendant_sha":"c"*40,"relation":"ancestor"}}
+        first=self.rc.record_verification_snapshot(item,owner,1,token=self.tokens[owner],snapshot=snapshot,artifact_sha256="e"*64)
+        reopened_engine=Engine(self.path)
+        reopened=ReleaseCoordinator(reopened_engine.db,enabled=True,supervisor_engine=reopened_engine)
+        replay=reopened.record_verification_snapshot(item,owner,1,token=self.tokens[owner],snapshot=snapshot,artifact_sha256="e"*64)
+        reopened_engine.db.close()
+        self.assertFalse(first["duplicate"]); self.assertTrue(replay["duplicate"])
+        self.assertEqual(first["snapshot_id"],replay["snapshot_id"])
+        self.assertTrue(first["verification_only"])
+        self.assertFalse(first["provider_authority"] or first["merge_authorized"] or first["deploy_authorized"])
+        with self.assertRaisesRegex(ValueError,"verification-only snapshot"):
+            self.rc.create_fixture_merge_intent(item,owner,1,token=self.tokens[owner],snapshot=snapshot,candidate_sha="d"*40)
+        stored=self.db.execute("SELECT verification_sha,artifact_sha256,checkpoint_sha,checkpoint_evidence,ancestry_evidence FROM release_verification_snapshots WHERE snapshot_id=?",(first["snapshot_id"],)).fetchone()
+        self.assertEqual(("c"*40,"e"*64,"d"*40),tuple(stored[:3]))
+        self.assertEqual("accepted",json.loads(stored[3])["status"])
+        self.assertEqual("verified",json.loads(stored[4])["status"])
+        self.assertEqual(0,self.db.execute("SELECT COUNT(*) FROM release_external_intents WHERE item_id=?",(item,)).fetchone()[0])
+        self.assertEqual("intent",next(row["state"] for row in self.rc.list() if row["id"]==item))
+        with self.assertRaisesRegex(ValueError,"replay conflicts"):
+            self.rc.record_verification_snapshot(item,owner,1,token=self.tokens[owner],snapshot=snapshot,artifact_sha256="f"*64)
+        with self.assertRaisesRegex(sqlite3.IntegrityError,"immutable"):
+            self.db.execute("UPDATE release_verification_snapshots SET artifact_sha256=? WHERE snapshot_id=?",("f"*64,first["snapshot_id"]))
+
+    def test_frozen_snapshot_rejects_ambiguous_or_incomplete_provenance_and_ancestry(self):
+        key="frozen-ambiguous-snapshot"; repo="org/frozen-ambiguous-snapshot"
+        pr_identity=repo+"#"+str(sum(ord(c) for c in key)+1)
+        item=self.enqueue(key,"repository:"+repo,identity_members=[{"type":"pull_request","identity":pr_identity,"head_sha":"b"*40}])
+        owner="frozen-ambiguous-owner"; self.claim(owner,["repository:"+repo])
+        originals=[{"type":"pull_request","identity":pr_identity,"source_sha":"b"*40}]
+        base={"type":"frozen_verification_snapshot","verification_sha":"c"*40,"original_members":originals,
+            "checkpoint":{"status":"accepted","checkpoint_sha":"d"*40,"evidence_id":"accepted-checkpoint-1","included_members":originals},
+            "ancestry":{"status":"verified","evidence_id":"ancestry-proof-1","ancestor_sha":"d"*40,"descendant_sha":"c"*40,"relation":"ancestor"}}
+        variants=[
+            {**base,"checkpoint":{**base["checkpoint"],"status":"unknown"}},
+            {**base,"checkpoint":{**base["checkpoint"],"included_members":[]}},
+            {**base,"ancestry":{**base["ancestry"],"ancestor_sha":"a"*40}},
+            {**base,"ancestry":{**base["ancestry"],"descendant_sha":"b"*40}},
+            {**base,"original_members":[]},
+        ]
+        for candidate in variants:
+            with self.assertRaises(ValueError):
+                self.rc.record_verification_snapshot(item,owner,1,token=self.tokens[owner],snapshot=candidate,artifact_sha256="e"*64)
+        self.assertEqual(0,self.db.execute("SELECT COUNT(*) FROM release_verification_snapshots WHERE item_id=?",(item,)).fetchone()[0])
+        with self.assertRaisesRegex(ValueError,"SHA-256"):
+            self.rc.record_verification_snapshot(item,owner,1,token=self.tokens[owner],snapshot=base,artifact_sha256="uploaded-but-unhashed")
+
+    def test_schedule_cause_receipts_follow_candidate_across_claim_attempt(self):
+        item=self.enqueue("cause-claim-transition","repository:org/cause-claim-transition")
+        auth=self.cause_owner(item,"cause-claim-owner")
+        first=self.rc.record_schedule_cause(item,0,1,**auth,cause_type="threshold",cause_id="checks-failed")
+        self.assertEqual(item,self.claim("cause-claim-owner",["repository:org/cause-claim-transition"]))
+        daily=self.rc.record_schedule_cause(item,1,1,**auth,cause_type="daily",cause_id="2026-12-04")
+        replay=self.rc.record_schedule_cause(item,1,1,**auth,cause_type="threshold",cause_id="checks-failed")
+        self.assertEqual(first["identity_sha256"],daily["identity_sha256"])
+        self.assertTrue(daily["candidate_attempt_deduplicated"])
+        self.assertTrue(replay["duplicate_cause"])
+        self.assertEqual(1,self.db.execute("SELECT COUNT(*) FROM release_schedule_candidates WHERE item_id=?",(item,)).fetchone()[0])
+        self.assertEqual(2,self.db.execute("SELECT COUNT(*) FROM release_schedule_cause_receipts WHERE item_id=?",(item,)).fetchone()[0])
+
+    def test_authorized_commit_only_admission_and_cross_batch_identity_conflict(self):
+        project="commit-only-project"; domains=["repository:org/commit-only"]
+        self.engine.register_project(project,self.tmp.name)
+        self.rc.set_project_policy(project,version="v1",domains=domains,actor="fixture")
+        members=[{"type":"commit","identity":"a"*40,"authorization":{"type":"direct_commit","reference":"approval-record-1"}},
+                 {"type":"commit","identity":"b"*40,"authorization":{"type":"revert","reference":"revert-record-2"}}]
+        payload={"project_id":project,"domains":domains,"identity_members":members,"head_sha":"c"*40,"target_sha":"d"*40}
+        item=self.rc.enqueue("commit-only",payload)
+        self.assertEqual(item,self.rc.enqueue("commit-only",payload))
+        self.assertIsNone(self.db.execute("SELECT pr_identity FROM release_items WHERE id=?",(item,)).fetchone()[0])
+        self.assertEqual(2,self.db.execute("SELECT COUNT(*) FROM release_identity_members WHERE item_id=?",(item,)).fetchone()[0])
+        self.db.execute("UPDATE release_items SET state='failed' WHERE id=?",(item,))
+        conflicting={**payload,"identity_members":[{**members[0],"authorization":{"type":"revert","reference":"different-record"}}]}
+        with self.assertRaisesRegex(ValueError,"different work"):
+            self.rc.enqueue("commit-cumulative-conflict",conflicting)
+        with self.assertRaisesRegex(ValueError,"no PR merge-readiness path"):
+            self.rc.create_fixture_merge_intent(item,"nobody",1,token="x",snapshot={},candidate_sha="e"*40)
+
+    def test_single_pr_member_head_must_match_batch_and_readiness_evidence(self):
+        project="single-member-head"; domains=["repository:org/single-member-head"]
+        self.engine.register_project(project,self.tmp.name)
+        self.rc.set_project_policy(project,version="v1",domains=domains,actor="fixture")
+        pr="org/single-member-head#8"
+        members=[{"type":"pull_request","identity":pr,"head_sha":"b"*40}]
+        payload={"project_id":project,"domains":domains,"identity_members":members,"head_sha":"a"*40,"target_sha":"c"*40}
+        with self.assertRaisesRegex(ValueError,"member head_sha must match"):
+            self.rc.enqueue("single-member-mismatch",payload)
+        payload["head_sha"]="b"*40
+        item=self.rc.enqueue("single-member-head",payload)
+        owner="single-member-owner"; self.assertEqual(item,self.claim(owner,domains))
+        def snapshot(head):
+            return {"pr_identity":pr,"head_sha":head,"base_sha":"c"*40,"policy_version":"v1",
+                "checks":{"ci":"success"},"approvals":1,"draft":False,"hold":False}
+        with self.assertRaisesRegex(ValueError,"readiness is not established"):
+            self.rc.create_fixture_merge_intent(item,owner,1,token=self.tokens[owner],snapshot=snapshot("a"*40),candidate_sha="d"*40)
+        merge=self.rc.create_fixture_merge_intent(item,owner,1,token=self.tokens[owner],snapshot=snapshot("b"*40),candidate_sha="d"*40)
+        self.assertEqual("fixture_github_merge",self.db.execute("SELECT operation FROM release_external_intents WHERE id=?",(merge,)).fetchone()[0])
+
+    def test_multiple_durable_schedule_candidates_fail_closed(self):
+        item=self.enqueue("cause-ambiguous-candidates","repository:org/cause-ambiguous-candidates")
+        itemrow=self.db.execute("SELECT * FROM release_items WHERE id=?",(item,)).fetchone()
+        members=[dict(row) for row in self.db.execute("SELECT ordinal,member_type,identity,authorization,identity_sha256,head_sha FROM release_identity_members WHERE item_id=? ORDER BY ordinal",(item,))]
+        for attempt in (0,1):
+            identity={"item_id":item,"attempt":attempt,"generation":1,"policy_version":itemrow["policy_version"],
+                "policy_domains":itemrow["policy_domains"],"members":members}
+            identity_sha=hashlib.sha256(json.dumps(identity,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+            self.db.execute("INSERT INTO release_schedule_candidates VALUES(?,?,?,?,?,?)",(item,attempt,1,itemrow["policy_version"],identity_sha,self.rc.clock()))
+            receipt_body={**identity,"identity_sha256":identity_sha,"cause_type":"threshold","cause_id":"predecessor-%d"%attempt}
+            receipt_sha=hashlib.sha256(json.dumps(receipt_body,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+            result={"item_id":item,"attempt":attempt,"generation":1,"policy_version":itemrow["policy_version"],
+                "identity_sha256":identity_sha,"cause_type":"threshold","cause_id":"predecessor-%d"%attempt,
+                "candidate_created":True,"candidate_attempt_deduplicated":False,"offline_receipt_only":True,"merge_authorized":False}
+            self.db.execute("INSERT INTO release_schedule_cause_receipts VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (item,attempt,"threshold","predecessor-%d"%attempt,1,itemrow["policy_version"],identity_sha,receipt_sha,
+                 json.dumps(result,sort_keys=True,separators=(",",":")),self.rc.clock()))
+        with self.assertRaisesRegex(ValueError,"multiple durable schedule candidates"):
+            auth=self.cause_owner(item,"cause-ambiguous-owner")
+            self.rc.record_schedule_cause(item,0,1,**auth,cause_type="manual",cause_id="new-cause")
+        self.assertEqual(2,self.db.execute("SELECT COUNT(*) FROM release_schedule_candidates WHERE item_id=?",(item,)).fetchone()[0])
+        self.assertEqual(2,self.db.execute("SELECT COUNT(*) FROM release_schedule_cause_receipts WHERE item_id=?",(item,)).fetchone()[0])
+
+    def test_multi_pr_batch_requires_readiness_for_each_exact_member_head(self):
+        project="multi-ready-project"; domains=["repository:org/multi-a","repository:org/multi-b"]
+        self.engine.register_project(project,self.tmp.name)
+        self.rc.set_project_policy(project,version="v1",domains=domains,actor="fixture")
+        members=[{"type":"pull_request","identity":"org/multi-a#12","head_sha":"d"*40},
+                 {"type":"pull_request","identity":"org/multi-b#13","head_sha":"c"*40}]
+        item=self.rc.enqueue("multi-ready",{"project_id":project,"domains":domains,"identity_members":members,
+            "head_sha":"d"*40,"target_sha":"a"*40})
+        owner="multi-ready-owner"; self.assertEqual(item,self.claim(owner,domains))
+        def snapshot(pr,head):
+            return {"pr_identity":pr,"head_sha":head,"base_sha":"a"*40,"policy_version":"v1",
+                "checks":{"ci":"success"},"approvals":1,"draft":False,"hold":False}
+        incomplete=snapshot("org/multi-a#12","d"*40)
+        with self.assertRaisesRegex(ValueError,"one readiness snapshot per exact PR"):
+            self.rc.create_fixture_merge_intent(item,owner,1,token=self.tokens[owner],snapshot=incomplete,candidate_sha="e"*40)
+        complete={**incomplete,"member_snapshots":[
+            {"pr_identity":"org/multi-a#12","snapshot":snapshot("org/multi-a#12","d"*40)},
+            {"pr_identity":"org/multi-b#13","snapshot":snapshot("org/multi-b#13","c"*40)}]}
+        merge=self.rc.create_fixture_merge_intent(item,owner,1,token=self.tokens[owner],snapshot=complete,candidate_sha="e"*40)
+        readiness=json.loads(self.db.execute("SELECT exact_request FROM release_external_intents WHERE item_id=? AND operation='fixture_github_readiness'",(item,)).fetchone()[0])
+        self.assertEqual(["org/multi-a#12","org/multi-b#13"],[r["pr_identity"] for r in readiness["member_readiness"]])
+        self.assertEqual("fixture_github_merge",self.db.execute("SELECT operation FROM release_external_intents WHERE id=?",(merge,)).fetchone()[0])
+
+    def test_predecessor_schedule_candidate_identity_migrates_across_claim(self):
+        item=self.enqueue("cause-legacy-candidate","repository:org/cause-legacy-candidate")
+        itemrow=self.db.execute("SELECT * FROM release_items WHERE id=?",(item,)).fetchone()
+        old_members=[dict(row) for row in self.db.execute("SELECT ordinal,member_type,identity,authorization,identity_sha256 FROM release_identity_members WHERE item_id=? ORDER BY ordinal",(item,))]
+        old_identity={"item_id":item,"attempt":0,"generation":1,"policy_version":itemrow["policy_version"],
+            "policy_domains":itemrow["policy_domains"],"members":old_members}
+        old_identity_sha=hashlib.sha256(json.dumps(old_identity,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+        self.db.execute("INSERT INTO release_schedule_candidates VALUES(?,?,?,?,?,?)",(item,0,1,itemrow["policy_version"],old_identity_sha,self.rc.clock()))
+        old_receipt_body={**old_identity,"identity_sha256":old_identity_sha,"cause_type":"threshold","cause_id":"same-receipt"}
+        old_receipt_sha=hashlib.sha256(json.dumps(old_receipt_body,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+        old_result={"item_id":item,"attempt":0,"generation":1,"policy_version":itemrow["policy_version"],
+            "identity_sha256":old_identity_sha,"cause_type":"threshold","cause_id":"same-receipt",
+            "candidate_created":True,"candidate_attempt_deduplicated":False,"offline_receipt_only":True,"merge_authorized":False}
+        self.db.execute("INSERT INTO release_schedule_cause_receipts VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (item,0,"threshold","same-receipt",1,itemrow["policy_version"],old_identity_sha,old_receipt_sha,
+             json.dumps(old_result,sort_keys=True,separators=(",",":")),self.rc.clock()))
+        self.assertEqual(item,self.claim("cause-legacy-owner",["repository:org/cause-legacy-candidate"]))
+        # Existing predecessor rows stored candidate and receipt attempt 0. A
+        # reopened coordinator recognizes that immutable identity at attempt 1.
+        reopened=ReleaseCoordinator(self.db,enabled=True,supervisor_engine=self.engine)
+        replay=reopened.record_schedule_cause(item,1,1,owner="cause-legacy-owner",token=self.tokens["cause-legacy-owner"],cause_type="threshold",cause_id="same-receipt")
+        self.assertTrue(replay["duplicate_cause"])
+        self.assertEqual(old_identity_sha,replay["identity_sha256"])
+
+    def test_concurrent_same_schedule_cause_commits_one_candidate_and_receipt(self):
+        item=self.enqueue("cause-concurrent","repository:org/cause-concurrent")
+        auth=self.cause_owner(item,"cause-concurrent-owner")
+        barrier=threading.Barrier(2); outcomes=[]; errors=[]
+        def record():
+            try:
+                engine=Engine(self.path)
+                rc=ReleaseCoordinator(engine.db,enabled=True,supervisor_engine=engine)
+                barrier.wait(timeout=5)
+                outcomes.append(rc.record_schedule_cause(item,0,1,**auth,cause_type="manual",cause_id="same-request"))
+                engine.db.close()
+            except BaseException as exc: errors.append(exc)
+        threads=[threading.Thread(target=record) for _ in range(2)]
+        [t.start() for t in threads]; [t.join(10) for t in threads]
+        self.assertFalse(errors)
+        self.assertTrue(all(not t.is_alive() for t in threads))
+        self.assertEqual(1,self.db.execute("SELECT COUNT(*) FROM release_schedule_candidates WHERE item_id=? AND attempt=0",(item,)).fetchone()[0])
+        self.assertEqual(1,self.db.execute("SELECT COUNT(*) FROM release_schedule_cause_receipts WHERE item_id=? AND attempt=0",(item,)).fetchone()[0])
+        self.assertEqual(1,sum(1 for result in outcomes if result.get("duplicate_cause")))
 
     def test_priority_precedes_fifo_and_aged_old_work_catches_new_high_priority(self):
         project="priority-project"; domains=["repository:org/priority"]
@@ -1221,6 +1636,313 @@ class ReleaseCoordinatorTests(unittest.TestCase):
         result=self.rc.run_synthetic_lifecycle(item,"ambiguous-deploy-owner",1,token=self.tokens["ambiguous-deploy-owner"],ambiguous_deployment=True)
         self.assertEqual(("needs_review","deploy"),(result["state"],result["stage"]))
         self.assertEqual(1,self.db.execute("SELECT COUNT(*) FROM release_synthetic_effects WHERE item_id=? AND stage='deploy'",(item,)).fetchone()[0])
+
+    def _verification_fixture(self, key, priority=0, dependencies=(), project=None):
+        project=project or "verify-project-"+key
+        if not self.db.execute("SELECT 1 FROM projects WHERE id=?",(project,)).fetchone():
+            self.engine.register_project(project,self.tmp.name)
+        grouped=project in {"verify-shared-project","verify-parallel-project"}
+        domains=["repository:org/verify-shared"] if grouped else ["repository:org/verify-"+key]
+        self.rc.set_project_policy(project,version="verify-v1",domains=domains,actor="fixture-operator",required_checks=("unit","integration"))
+        number=int(hashlib.sha256(key.encode()).hexdigest()[:6],16)+1
+        repo="org/verify-shared" if grouped else "org/verify-"+key
+        payload={"project_id":project,"domains":domains,"pr_identity":f"{repo}#{number}","head_sha":"b"*40,"target_sha":"a"*40}
+        item=self.rc.enqueue("verify-key-"+key,payload,priority=priority,dependencies=dependencies)
+        owner="verify-owner-"+key; token=owner+"-token"
+        self.engine.register_supervisor(owner,project,"fixture-worker",token_hash=hashlib.sha256(token.encode()).hexdigest(),responsibilities=_fixture_responsibility(project,owner))
+        return item,owner,token
+
+    def _verification_evidence(self, job):
+        checks=[{"name":name,"status":"success","source":"fixture-ci","run_id":"run-"+name,
+                 "candidate_sha":"c"*40,"base_sha":job["base_sha"]} for name in ("unit","integration")]
+        test_inventory=[{"name":check["name"],"result":"PASS"} for check in checks]
+        return {"candidate_sha":"c"*40,"base_sha":job["base_sha"],"policy_version":job["policy_version"],
+                "candidate_tree_sha":"e"*40,"candidate_binding":{"source":"fixture-tree-reader","evidence_id":"tree-binding-1","candidate_sha":"c"*40,"tree_sha":"e"*40},
+                "identity_sha256":job["identity_sha256"],"artifact_sha256":"d"*64,
+                "inventory_sha256":hashlib.sha256(json.dumps(test_inventory,sort_keys=True,separators=(",",":")).encode()).hexdigest(),
+                "environment_sha256":hashlib.sha256(b"fixture-environment").hexdigest(),
+                "config_sha256":hashlib.sha256(b"fixture-config").hexdigest(),
+                "dependency_sha256":hashlib.sha256(b"fixture-dependencies").hexdigest(),
+                "test_inventory":test_inventory,
+                "compatibility":{"state":"compatible","source":"fixture-compatibility","evidence_id":"compat-1"},"checks":checks}
+
+    def _governed_stage_evidence(self, item, job, candidate, requirements, policy_sha, qa_ids, *, omit=None, corrupt=None, binding_mismatch=None):
+        frozen=self._verification_evidence(job)
+        test={key:frozen[key] for key in ("inventory_sha256","environment_sha256","config_sha256","dependency_sha256")}
+        test["tests"]=frozen["test_inventory"]
+        stages=("source_review","hosted_verification","integration_acceptance")
+        record_ids={stage:f"{item}-{stage}" for stage in stages}
+        predecessors={"source_review":[],"hosted_verification":[],
+            "integration_acceptance":[record_ids["source_review"],record_ids["hosted_verification"]]}
+        output=[]
+        for stage in stages:
+            if stage == omit:
+                continue
+            owner=f"qa-{stage}-{item}"
+            provider={"run_id":"run-unit","job_id":"job-integration","attempt":1,"check_source":"fixture-ci"}
+            record={"record_id":record_ids[stage],"item_id":item,"stage":stage,"status":"PASS",
+                "candidate":candidate,"policy":{"version":"verify-v1","sha256":policy_sha},
+                "requirements":requirements["requirement_ids"],
+                "reviewer":{"role":owner,"generation":job["generation"],"request_id":qa_ids[stage],
+                             "attempt_id":job["verification_attempt"]},
+                "test":test,"provenance":{"class":"hosted" if stage=="hosted_verification" else "independent",
+                    "author":owner,"source":"disposable-independent-fixture"},
+                "provider":provider,"timestamps":{"observed_at":self.rc.clock()-1,"expires_at":self.rc.clock()+300},
+                "artifact":{"id":f"artifact-{stage}","sha256":frozen["artifact_sha256"]},
+                "limitations":["synthetic fixture"],"predecessors":predecessors[stage]}
+            if binding_mismatch:
+                record["reviewer"][binding_mismatch[0]]=binding_mismatch[1]
+            if corrupt == (stage,"candidate"):
+                record["candidate"]={**candidate,"tree":"f"*40}
+            if corrupt == (stage,"artifact"):
+                record["artifact"]={**record["artifact"],"sha256":"f"*64}
+            output.append(record)
+        return output
+
+    def _prepare_governed_candidate(self, key, *, priority=0, dependencies=(), omit=None, corrupt=None, hold=False, binding_mismatch=None):
+        boundary=_GovernedActivationFixture()
+        item,owner,token=self._verification_fixture(key,priority=priority,dependencies=dependencies,project="governed-activation-project")
+        self.rc.evidence_ledger.evidence_boundary=boundary
+        payload=json.loads(self.db.execute("SELECT payload FROM release_items WHERE id=?",(item,)).fetchone()[0])
+        requirements={"stages":["source_review","hosted_verification","integration_acceptance"],
+            "require_independent":True,"max_age_seconds":3600,"not_applicable_allowed":[],
+            "requirement_ids":["101","102","103"]}
+        policy_sha=evidence_digest(requirements)
+        candidate={"repository":payload["pr_identity"].rsplit("#",1)[0],"project_id":payload["project_id"],
+            "head":"c"*40,"base":"a"*40,"tree":"e"*40,"manifest_sha256":None}
+        boundary.policy={"project_id":payload["project_id"],"version":"verify-v1","sha256":policy_sha,
+            "requirements":requirements,"candidate":candidate,"artifact_sha256":"d"*64,
+            "artifact_ids":{f"artifact-{stage}" for stage in ("source_review","hosted_verification","integration_acceptance")},
+            "provider":{"run_id":"run-unit","job_id":"job-integration","attempt":1,"check_source":"fixture-ci"}}
+        gate=self.rc.configure_evidence_gate(payload["project_id"],version="verify-v1",requirements=requirements)
+        self.assertEqual(policy_sha,gate["policy_sha256"])
+        job=self.rc.claim_verifications(owner,generation=1,token=token)[0]
+        self.assertFalse(job["activation_lock_acquired"])
+        self.assertEqual(0,self.db.execute("SELECT COUNT(*) FROM release_locks").fetchone()[0])
+        complete=self._verification_evidence(job)
+        self.assertEqual((candidate["head"],candidate["base"],candidate["tree"]),
+                         (complete["candidate_sha"],complete["base_sha"],complete["candidate_tree_sha"]))
+        self.rc.complete_verification(job["verification_id"],owner,1,token=token,evidence=complete)
+        qa_ids={}
+        for stage in ("source_review","hosted_verification","integration_acceptance"):
+            qa_ids[stage]=f"{item}-qa-{stage}"
+            deps=[qa_ids[x] for x in ("source_review","hosted_verification")] if stage=="integration_acceptance" else []
+            qa_owner=f"qa-{stage}-{item}"
+            boundary.qas[qa_ids[stage]]={"item_id":item,"attempt":job["verification_attempt"],"generation":1,
+                "stage":stage,"candidate_sha256":evidence_digest(candidate),"owner":qa_owner}
+            qa=self.rc.evidence_ledger.request_qa(request_id=qa_ids[stage],item_id=item,
+                attempt=job["verification_attempt"],generation=1,owner=qa_owner,dependencies=deps,
+                stage=stage,candidate=candidate)
+            qa=self.rc.evidence_ledger.transition_qa(qa["request_id"],expected_state="requested",state="ready",generation=1)
+            qa=self.rc.evidence_ledger.transition_qa(qa["request_id"],expected_state="ready",state="running",generation=1,
+                worker=f"worker-{stage}",session_id=f"session-{stage}")
+            result={"outcome":"terminal_success","source_record":f"{stage}-source"}
+            qa=self.rc.evidence_ledger.transition_qa(qa["request_id"],expected_state="running",state="accepted",generation=1,
+                result=result,execution_proof={"fixture":"execution","request_id":qa_ids[stage],"result_sha256":evidence_digest(result)},
+                reviewer_proof={"fixture":"reviewer","request_id":qa_ids[stage],"result_sha256":evidence_digest(result)})
+        records=self._governed_stage_evidence(item,job,candidate,requirements,gate["policy_sha256"],qa_ids,
+            omit=omit,corrupt=corrupt,binding_mismatch=binding_mismatch)
+        for record in records:
+            boundary.records[record["record_id"]]=record
+            self.rc.record_stage_evidence(record)
+        if hold:
+            self.rc.set_hold(item,actor="fixture-operator",reason="synthetic activation hold")
+        return item,owner,token,boundary,job,candidate
+
+    def test_governed_stage_evidence_activates_atomically_only_after_real_evaluation(self):
+        item,owner,token,boundary,job,candidate=self._prepare_governed_candidate("governed-positive")
+        self.assertEqual(0,self.db.execute("SELECT COUNT(*) FROM release_locks WHERE item_id=?",(item,)).fetchone()[0])
+        evaluation=self.rc.evaluate_stage_evidence(item_id=item,attempt=job["verification_attempt"],generation=1,candidate=candidate)
+        self.assertEqual("PASS",evaluation["state"],evaluation)
+        self.assertTrue(evaluation["trusted_execution"])
+        self.assertTrue(evaluation["promotion_eligible"])
+        self.assertEqual(0,self.db.execute("SELECT COUNT(*) FROM release_locks WHERE item_id=?",(item,)).fetchone()[0])
+        self.assertIsNone(self.rc.claim(owner,["repository:org/verify-governed-positive"],token=token))
+        self.assertEqual(item,self.rc.claim_verified_candidate(owner,["repository:org/verify-governed-positive"],token=token))
+        state,attempt=self.db.execute("SELECT state,attempt FROM release_items WHERE id=?",(item,)).fetchone()
+        locks=self.db.execute("SELECT domain,owner,generation FROM release_locks WHERE item_id=? ORDER BY domain",(item,)).fetchall()
+        self.assertEqual(("intent",1),(state,attempt))
+        self.assertEqual([("repository:org/verify-governed-positive",owner,1)],[tuple(row) for row in locks])
+        audit=self.db.execute("SELECT COUNT(*) FROM release_audit WHERE item_id=? AND action='intent_created'",(item,)).fetchone()[0]
+        self.assertEqual(1,audit)
+
+    def test_governed_activation_rejects_mismatches_withdrawn_sources_missing_stage_and_hold(self):
+        cases=(("wrong-candidate",None,("source_review","candidate"),None,False),
+               ("wrong-artifact",None,("hosted_verification","artifact"),None,False),
+               ("wrong-generation",None,None,("generation",2),False),
+               ("wrong-attempt",None,None,("attempt_id",2),False),
+               ("withdrawn-check-source",None,None,None,True),
+               ("missing-stage","integration_acceptance",None,None,False),
+               ("active-hold",None,None,None,False))
+        for key,omit,corrupt,binding_mismatch,withdraw_source in cases:
+            with self.subTest(case=key):
+                item,owner,token,boundary,job,candidate=self._prepare_governed_candidate(
+                    key,omit=omit,corrupt=corrupt,binding_mismatch=binding_mismatch,hold=key=="active-hold")
+                if withdraw_source:
+                    boundary.check_source_available=False
+                evaluated=self.rc.evaluate_stage_evidence(item_id=item,attempt=job["verification_attempt"],generation=1,candidate=candidate)
+                self.assertEqual("BLOCKED",evaluated["state"],evaluated)
+                self.assertIsNone(self.rc.claim_verified_candidate(owner,["repository:org/verify-"+key],token=token))
+                self.assertEqual(0,self.db.execute("SELECT COUNT(*) FROM release_locks WHERE item_id=?",(item,)).fetchone()[0])
+
+    def test_independent_verification_leases_allow_parallel_candidates_without_activation_locks(self):
+        project="verify-parallel-project"
+        first,owner,token=self._verification_fixture("parallel-a",priority=0,project=project)
+        second,_,_=self._verification_fixture("parallel-b",priority=5,project=project)
+        jobs=self.rc.claim_verifications(owner,generation=1,token=token,limit=2)
+        self.assertEqual({first,second},{j["item_id"] for j in jobs})
+        self.assertTrue(all(j["activation_lock_acquired"] is False for j in jobs))
+        self.assertEqual(0,self.db.execute("SELECT COUNT(*) FROM release_locks WHERE item_id IN (?,?)",(first,second)).fetchone()[0])
+        before={r["id"]:(r["state"],r["attempt"]) for r in self.db.execute("SELECT id,state,attempt FROM release_items WHERE id IN (?,?)",(first,second))}
+        self.assertEqual({first,second},set(before))
+        self.assertTrue(all(state=="queued" and attempt==0 for state,attempt in before.values()))
+        for job in jobs:
+            self.rc.complete_verification(job["verification_id"],owner,1,token=token,evidence=self._verification_evidence(job))
+        self.assertEqual(2,self.db.execute("SELECT COUNT(*) FROM release_verification_attempts WHERE state='verified'").fetchone()[0])
+        self.assertEqual(0,self.db.execute("SELECT COUNT(*) FROM release_locks").fetchone()[0])
+
+    def test_frozen_verification_rejects_empty_inventory_and_inventory_digest_substitution(self):
+        _,owner,token=self._verification_fixture("exact-test-inventory")
+        job=self.rc.claim_verifications(owner,token=token)[0]
+        evidence=self._verification_evidence(job)
+        evidence["test_inventory"]=[]
+        with self.assertRaisesRegex(ValueError,"non-empty exact test-case inventory"):
+            self.rc.complete_verification(job["verification_id"],owner,1,token=token,evidence=evidence)
+        evidence=self._verification_evidence(job)
+        evidence["inventory_sha256"]="f"*64
+        with self.assertRaisesRegex(ValueError,"does not bind"):
+            self.rc.complete_verification(job["verification_id"],owner,1,token=token,evidence=evidence)
+        row=self.db.execute("SELECT state FROM release_verification_attempts WHERE verification_id=?",(job["verification_id"],)).fetchone()
+        self.assertEqual("verifying",row[0])
+
+    def test_verified_candidate_without_independent_gate_cannot_activate_claimant_evidence(self):
+        project="verify-activation-project"
+        item,owner,token=self._verification_fixture("activation",project=project)
+        domains=["repository:org/verify-activation"]
+        self.assertIsNone(self.rc.claim_verified_candidate(owner,domains,token=token))
+        jobs=self.rc.claim_verifications(owner,token=token)
+        self.rc.complete_verification(jobs[0]["verification_id"],owner,1,token=token,evidence=self._verification_evidence(jobs[0]))
+        self.assertIsNone(self.rc.claim_verified_candidate(owner,domains,token=token))
+        self.assertEqual(("queued",0),tuple(self.db.execute("SELECT state,attempt FROM release_items WHERE id=?",(item,)).fetchone()))
+        self.assertEqual(0,self.db.execute("SELECT COUNT(*) FROM release_locks WHERE item_id=?",(item,)).fetchone()[0])
+
+    def test_coordinator_evidence_boundary_is_explicitly_injected_and_defaults_to_deny(self):
+        self.assertIsNone(self.rc.evidence_ledger.evidence_boundary)
+        boundary=object()
+        db=sqlite3.connect(":memory:",isolation_level=None)
+        injected=ReleaseCoordinator(db,evidence_boundary=boundary)
+        self.assertIs(boundary,injected.evidence_ledger.evidence_boundary)
+        db.close()
+
+    def test_verified_candidate_fences_frozen_verification_to_current_generation(self):
+        from unittest.mock import Mock
+        project="verify-generation-fence-project"
+        item,owner,token=self._verification_fixture("generation-fence",project=project)
+        job=self.rc.claim_verifications(owner,token=token)[0]
+        self.rc.complete_verification(job["verification_id"],owner,1,token=token,evidence=self._verification_evidence(job))
+        requirements={"stages":["source_review","hosted_verification","integration_acceptance"],"require_independent":True,
+            "max_age_seconds":3600,"not_applicable_allowed":[],"requirement_ids":["101","102","103"]}
+        self.rc.configure_evidence_gate(project,version="verify-v1",requirements=requirements)
+        # Model a pre-existing/corrupt frozen row: the normal ledger trigger
+        # prevents this mutation, so remove it only inside this disposable DB.
+        self.db.execute("DROP TRIGGER release_verification_frozen_update")
+        self.db.execute("UPDATE release_verification_attempts SET generation=2 WHERE verification_id=?",(job["verification_id"],))
+        self.db.execute("CREATE TRIGGER release_verification_frozen_update BEFORE UPDATE ON release_verification_attempts WHEN OLD.state='verified' BEGIN SELECT RAISE(ABORT,'verified candidate evidence is immutable'); END")
+        evaluate=Mock(return_value={"state":"PASS","trusted_execution":True,"promotion_eligible":True})
+        self.rc.evidence_ledger.evaluate=evaluate
+        self.assertIsNone(self.rc.claim_verified_candidate(owner,["repository:org/verify-generation-fence"],token=token))
+        evaluate.assert_not_called()
+        self.assertEqual(("queued",0),tuple(self.db.execute("SELECT state,attempt FROM release_items WHERE id=?",(item,)).fetchone()))
+        self.assertEqual(0,self.db.execute("SELECT COUNT(*) FROM release_locks WHERE item_id=?",(item,)).fetchone()[0])
+
+    def test_explicit_evidence_gate_closes_legacy_activation_claim_path(self):
+        project="verify-gated-activation-project"
+        item,owner,token=self._verification_fixture("gated-activation",project=project)
+        domains=["repository:org/verify-gated-activation"]
+        job=self.rc.claim_verifications(owner,token=token)[0]
+        self.rc.complete_verification(job["verification_id"],owner,1,token=token,evidence=self._verification_evidence(job))
+        requirements={"stages":["source_review","hosted_verification","integration_acceptance"],"require_independent":True,"max_age_seconds":3600,
+            "not_applicable_allowed":[],"requirement_ids":["101","102","103"]}
+        with self.assertRaisesRegex(ValueError,"must equal"):
+            self.rc.configure_evidence_gate(project,version="wrong-policy-version",requirements=requirements)
+        self.rc.configure_evidence_gate(project,version="verify-v1",requirements=requirements)
+        self.assertIsNone(self.rc.claim(owner,domains,token=token))
+        self.assertIsNone(self.rc.claim_verified_candidate(owner,domains,token=token))
+        self.assertEqual(("queued",0),tuple(self.db.execute("SELECT state,attempt FROM release_items WHERE id=?",(item,)).fetchone()))
+        self.assertEqual(0,self.db.execute("SELECT COUNT(*) FROM release_locks WHERE item_id=?",(item,)).fetchone()[0])
+
+    def test_verified_activation_keeps_reviewed_and_verified_candidates_queued_without_evidence_gate(self):
+        project="verify-shared-project"
+        blocked,owner,token=self._verification_fixture("activation-review-high",priority=1000,project=project)
+        ready,_,_=self._verification_fixture("activation-ready-low",priority=-1000,project=project)
+        blocked_job=self.rc.claim_verifications(owner,token=token,limit=1)[0]
+        self.assertEqual(blocked,blocked_job["item_id"])
+        self.rc.review_verification(blocked_job["verification_id"],actor="fixture-operator",reason="verification worker outcome unknown")
+        ready_job=self.rc.claim_verifications(owner,token=token,limit=1)[0]
+        self.assertEqual(ready,ready_job["item_id"])
+        self.rc.complete_verification(ready_job["verification_id"],owner,1,token=token,evidence=self._verification_evidence(ready_job))
+        self.assertIsNone(self.rc.claim_verified_candidate(owner,["repository:org/verify-shared"],token=token))
+        self.assertEqual(("queued",0),tuple(self.db.execute("SELECT state,attempt FROM release_items WHERE id=?",(blocked,)).fetchone()))
+        self.assertEqual("needs_review",self.db.execute("SELECT state FROM release_verification_attempts WHERE item_id=? ORDER BY verification_attempt DESC LIMIT 1",(blocked,)).fetchone()[0])
+        self.assertEqual(("queued",0),tuple(self.db.execute("SELECT state,attempt FROM release_items WHERE id=?",(ready,)).fetchone()))
+        self.assertEqual(0,self.db.execute("SELECT COUNT(*) FROM release_locks WHERE item_id IN (?,?)",(blocked,ready)).fetchone()[0])
+
+    def test_blocked_high_priority_candidate_is_skipped_and_dependencies_are_explicit(self):
+        project="verify-shared-project"
+        parent,owner,token=self._verification_fixture("dependency-parent",priority=-10,project=project)
+        blocked,_,_=self._verification_fixture("dependency-child",priority=1000,dependencies=(parent,),project=project)
+        independent,_,_=self._verification_fixture("dependency-independent",priority=1,project=project)
+        state=self.rc.verification_eligibility(blocked)
+        self.assertEqual(("waiting","dependencies_pending"),(state["state"],state["reason"]))
+        job=self.rc.claim_verifications(owner,generation=1,token=token)[0]
+        self.assertEqual(independent,job["item_id"])
+        self.assertEqual("waiting",self.rc.verification_eligibility(blocked)["state"])
+
+    def test_concurrent_verification_claims_are_serialized_and_do_not_double_lease(self):
+        _,owner,token=self._verification_fixture("concurrent")
+        second_db=sqlite3.connect(self.path,isolation_level=None,check_same_thread=False,timeout=10)
+        second=ReleaseCoordinator(second_db,enabled=True,supervisor_engine=self.engine)
+        barrier=threading.Barrier(2); results=[]; errors=[]
+        def claim(rc):
+            try:
+                barrier.wait(timeout=5)
+                results.extend(rc.claim_verifications(owner,generation=1,token=token,limit=1))
+            except Exception as exc:
+                errors.append(exc)
+        workers=[threading.Thread(target=claim,args=(rc,)) for rc in (self.rc,second)]
+        for worker in workers: worker.start()
+        for worker in workers: worker.join(timeout=10)
+        second_db.close()
+        self.assertEqual([],errors)
+        self.assertEqual(1,len(results))
+        self.assertEqual(1,self.db.execute("SELECT COUNT(*) FROM release_verification_attempts WHERE state='verifying'").fetchone()[0])
+        self.assertEqual(0,self.db.execute("SELECT COUNT(*) FROM release_locks").fetchone()[0])
+
+    def test_dependency_cycle_is_blocked_even_if_legacy_rows_are_mutated(self):
+        project="verify-shared-project"
+        first,_,_=self._verification_fixture("cycle-first",project=project)
+        second,_,_=self._verification_fixture("cycle-second",dependencies=(first,),project=project)
+        self.db.execute("UPDATE release_items SET dependencies=? WHERE id=?",(json.dumps([second]),first))
+        self.assertEqual("dependency_cycle",self.rc.verification_eligibility(first)["reason"])
+        self.assertEqual("dependency_cycle",self.rc.verification_eligibility(second)["reason"])
+
+    def test_verification_rejects_stale_evidence_and_hold_and_never_replays_lease(self):
+        item,owner,token=self._verification_fixture("stale")
+        job=self.rc.claim_verifications(owner,generation=1,token=token)[0]
+        evidence=self._verification_evidence(job); evidence["base_sha"]="e"*40
+        with self.assertRaisesRegex(ValueError,"stale or bound"):
+            self.rc.complete_verification(job["verification_id"],owner,1,token=token,evidence=evidence)
+        self.rc.set_hold(item,actor="fixture-operator",reason="review hold")
+        with self.assertRaisesRegex(ValueError,"policy changed or HOLD"):
+            self.rc.complete_verification(job["verification_id"],owner,1,token=token,evidence=self._verification_evidence(job))
+        self.assertEqual("verifying",self.db.execute("SELECT state FROM release_verification_attempts WHERE verification_id=?",(job["verification_id"],)).fetchone()[0])
+        self.assertEqual([],self.rc.claim_verifications(owner,generation=1,token=token))
+        self.rc.set_hold(item,actor="fixture-operator")
+        self.rc.review_verification(job["verification_id"],actor="fixture-operator",reason="worker outcome unavailable after restart")
+        restarted=ReleaseCoordinator(self.db,enabled=True,supervisor_engine=self.engine)
+        self.assertEqual("needs_review",self.db.execute("SELECT state FROM release_verification_attempts WHERE verification_id=?",(job["verification_id"],)).fetchone()[0])
+        self.assertEqual([],restarted.claim_verifications(owner,generation=1,token=token))
+        self.assertEqual(0,self.db.execute("SELECT COUNT(*) FROM release_locks").fetchone()[0])
 
 
 if __name__ == "__main__": unittest.main()

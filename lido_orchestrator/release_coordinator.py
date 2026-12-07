@@ -13,6 +13,7 @@ import time
 import uuid
 import hmac
 from datetime import datetime, timezone
+from .release_evidence import ReleaseEvidenceLedger
 
 
 class ReleaseCoordinator:
@@ -32,7 +33,7 @@ class ReleaseCoordinator:
         "malformed_data", "malformed_identity", "malformed_pagination", "malformed_pr_or_run_identity",
         "merge_sha_unknown", "missing_data", "natural_post_merge_push_run_observed",
         "natural_post_merge_push_run_with_unknown_gates", "pending_or_nonfinal", "provider_failure",
-        "rate_limited", "required_gate_failure", "required_gate_unknown", "transport_failure",
+        "rate_limited", "required_gate_failure", "required_gate_unknown", "transport_failure", "unsupported_endpoint",
     })
     COMPLETE_CAPTURE_CLASSIFICATIONS = frozenset({
         "candidate_checks_and_reviews_ready_merge_not_observed", "candidate_merge_observed",
@@ -42,7 +43,7 @@ class ReleaseCoordinator:
 
     def __init__(self, db: sqlite3.Connection, *, clock=time.time, enabled=False, aging_seconds=3600, supervisor_engine=None,
                  poll_interval_seconds=300, stale_seconds=900, timeout_seconds=7200,
-                 fallback_seconds=300, sleep=time.sleep):
+                 fallback_seconds=300, sleep=time.sleep, evidence_boundary=None):
         if type(aging_seconds) is not int or aging_seconds < 1:
             raise ValueError("aging_seconds must be a positive integer")
         if any(type(v) is not int or v < 1 for v in (poll_interval_seconds, stale_seconds, timeout_seconds)) or not poll_interval_seconds <= stale_seconds <= timeout_seconds:
@@ -58,6 +59,7 @@ class ReleaseCoordinator:
         self.supervisor_engine = supervisor_engine
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys=ON")
+        self.evidence_ledger = ReleaseEvidenceLedger(self.db, clock=self.clock, evidence_boundary=evidence_boundary)
         self.db.executescript("""
         CREATE TABLE IF NOT EXISTS release_items(
           id TEXT PRIMARY KEY, idempotency_key TEXT NOT NULL UNIQUE, payload TEXT NOT NULL,
@@ -70,6 +72,50 @@ class ReleaseCoordinator:
           policy_requirements TEXT NOT NULL DEFAULT '{"required_acceptance":["healthy"],"required_approvals":1,"required_checks":["ci"]}',
           heartbeat REAL, attempt INTEGER NOT NULL DEFAULT 0,
           admission_hold_reason TEXT, admission_identity_known INTEGER NOT NULL DEFAULT 0 CHECK(admission_identity_known IN (0,1)));
+        CREATE TABLE IF NOT EXISTS release_identity_members(
+          item_id TEXT NOT NULL REFERENCES release_items(id), ordinal INTEGER NOT NULL,
+          member_type TEXT NOT NULL CHECK(member_type IN ('pull_request','commit')),
+          identity TEXT NOT NULL, authorization TEXT, identity_sha256 TEXT NOT NULL, head_sha TEXT,
+          PRIMARY KEY(item_id,ordinal));
+        CREATE TABLE IF NOT EXISTS release_schedule_candidates(
+          item_id TEXT NOT NULL REFERENCES release_items(id), attempt INTEGER NOT NULL,
+          generation INTEGER NOT NULL, policy_version TEXT NOT NULL, identity_sha256 TEXT NOT NULL,
+          created REAL NOT NULL, PRIMARY KEY(item_id,attempt));
+        CREATE TABLE IF NOT EXISTS release_schedule_cause_receipts(
+          item_id TEXT NOT NULL, attempt INTEGER NOT NULL,
+          cause_type TEXT NOT NULL CHECK(cause_type IN ('threshold','daily','manual')),
+          cause_id TEXT NOT NULL, generation INTEGER NOT NULL, policy_version TEXT NOT NULL,
+          identity_sha256 TEXT NOT NULL, receipt_sha256 TEXT NOT NULL, result TEXT NOT NULL,
+          created REAL NOT NULL, PRIMARY KEY(item_id,attempt,cause_type,cause_id),
+          FOREIGN KEY(item_id,attempt) REFERENCES release_schedule_candidates(item_id,attempt));
+        CREATE TABLE IF NOT EXISTS release_verification_snapshots(
+          snapshot_id TEXT PRIMARY KEY, item_id TEXT NOT NULL REFERENCES release_items(id),
+          attempt INTEGER NOT NULL, owner TEXT NOT NULL, generation INTEGER NOT NULL,
+          verification_sha TEXT NOT NULL, provenance_sha256 TEXT NOT NULL,
+          artifact_sha256 TEXT NOT NULL, checkpoint_sha TEXT NOT NULL,
+          checkpoint_evidence TEXT NOT NULL, ancestry_evidence TEXT NOT NULL,
+          evidence_sha256 TEXT NOT NULL, created REAL NOT NULL,
+          UNIQUE(item_id,attempt,verification_sha));
+        -- Verification work has its own durable attempts and leases. It does not
+        -- reserve activation domains or mutate release_items.state/attempt.
+        CREATE TABLE IF NOT EXISTS release_verification_attempts(
+          verification_id TEXT PRIMARY KEY, item_id TEXT NOT NULL REFERENCES release_items(id),
+          verification_attempt INTEGER NOT NULL, owner TEXT NOT NULL, generation INTEGER NOT NULL,
+          state TEXT NOT NULL CHECK(state IN ('verifying','verified','failed','needs_review')),
+          created REAL NOT NULL, heartbeat REAL NOT NULL, base_sha TEXT NOT NULL,
+          policy_version TEXT NOT NULL, identity_sha256 TEXT NOT NULL,
+          artifact_sha256 TEXT, evidence_json TEXT, evidence_sha256 TEXT,
+          UNIQUE(item_id,verification_attempt));
+        CREATE UNIQUE INDEX IF NOT EXISTS release_one_live_verification
+          ON release_verification_attempts(item_id) WHERE state='verifying';
+        CREATE INDEX IF NOT EXISTS release_verification_queue
+          ON release_verification_attempts(state,created);
+        CREATE TRIGGER IF NOT EXISTS release_verification_frozen_update
+          BEFORE UPDATE ON release_verification_attempts WHEN OLD.state='verified'
+          BEGIN SELECT RAISE(ABORT,'verified candidate evidence is immutable'); END;
+        CREATE TRIGGER IF NOT EXISTS release_verification_frozen_delete
+          BEFORE DELETE ON release_verification_attempts WHEN OLD.state='verified'
+          BEGIN SELECT RAISE(ABORT,'verified candidate evidence is append-only'); END;
         CREATE INDEX IF NOT EXISTS release_queue_order ON release_items(state,priority,created);
         CREATE TABLE IF NOT EXISTS release_locks(
           domain TEXT NOT NULL, item_id TEXT NOT NULL REFERENCES release_items(id),
@@ -184,6 +230,14 @@ class ReleaseCoordinator:
         CREATE TRIGGER IF NOT EXISTS release_event_processing_no_delete BEFORE DELETE ON release_event_processing BEGIN SELECT RAISE(ABORT,'event processing is append-only'); END;
         CREATE TRIGGER IF NOT EXISTS release_schedule_tick_receipts_no_update BEFORE UPDATE ON release_schedule_tick_receipts BEGIN SELECT RAISE(ABORT,'scheduled tick receipts are append-only'); END;
         CREATE TRIGGER IF NOT EXISTS release_schedule_tick_receipts_no_delete BEFORE DELETE ON release_schedule_tick_receipts BEGIN SELECT RAISE(ABORT,'scheduled tick receipts are append-only'); END;
+        CREATE TRIGGER IF NOT EXISTS release_identity_members_no_update BEFORE UPDATE ON release_identity_members BEGIN SELECT RAISE(ABORT,'release identity membership is immutable'); END;
+        CREATE TRIGGER IF NOT EXISTS release_identity_members_no_delete BEFORE DELETE ON release_identity_members BEGIN SELECT RAISE(ABORT,'release identity membership is immutable'); END;
+        CREATE TRIGGER IF NOT EXISTS release_schedule_candidates_no_update BEFORE UPDATE ON release_schedule_candidates BEGIN SELECT RAISE(ABORT,'schedule candidate identity is immutable'); END;
+        CREATE TRIGGER IF NOT EXISTS release_schedule_candidates_no_delete BEFORE DELETE ON release_schedule_candidates BEGIN SELECT RAISE(ABORT,'schedule candidate identity is immutable'); END;
+        CREATE TRIGGER IF NOT EXISTS release_schedule_cause_receipts_no_update BEFORE UPDATE ON release_schedule_cause_receipts BEGIN SELECT RAISE(ABORT,'schedule cause receipts are append-only'); END;
+        CREATE TRIGGER IF NOT EXISTS release_schedule_cause_receipts_no_delete BEFORE DELETE ON release_schedule_cause_receipts BEGIN SELECT RAISE(ABORT,'schedule cause receipts are append-only'); END;
+        CREATE TRIGGER IF NOT EXISTS release_verification_snapshots_no_update BEFORE UPDATE ON release_verification_snapshots BEGIN SELECT RAISE(ABORT,'verification snapshots are immutable'); END;
+        CREATE TRIGGER IF NOT EXISTS release_verification_snapshots_no_delete BEFORE DELETE ON release_verification_snapshots BEGIN SELECT RAISE(ABORT,'verification snapshots are immutable'); END;
         CREATE TRIGGER IF NOT EXISTS release_observation_schedule_receipts_no_update BEFORE UPDATE ON release_observation_schedule_receipts BEGIN SELECT RAISE(ABORT,'provider observation receipts are append-only'); END;
         CREATE TRIGGER IF NOT EXISTS release_observation_schedule_receipts_no_delete BEFORE DELETE ON release_observation_schedule_receipts BEGIN SELECT RAISE(ABORT,'provider observation receipts are append-only'); END;
         CREATE TRIGGER IF NOT EXISTS release_quarantine_no_update BEFORE UPDATE ON release_quarantine BEGIN SELECT RAISE(ABORT,'release quarantine is append-only'); END;
@@ -223,6 +277,9 @@ class ReleaseCoordinator:
             for name, decl in additions:
                 if name not in cols:
                     self.db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+        member_cols = {r[1] for r in self.db.execute("PRAGMA table_info(release_identity_members)")}
+        if "head_sha" not in member_cols:
+            self.db.execute("ALTER TABLE release_identity_members ADD COLUMN head_sha TEXT")
         # Freeze the priority admitted by older queue schemas once, so a later
         # authorized reprioritization cannot change the idempotency identity.
         self.db.execute("UPDATE release_items SET admission_priority=priority WHERE admission_priority IS NULL")
@@ -242,6 +299,12 @@ class ReleaseCoordinator:
         # Existing queue rows have no trustworthy snapshot: never silently dispatch them.
         self.db.execute("UPDATE release_items SET state='needs_review',hold_reason='legacy policy snapshot unavailable' WHERE policy_version='' AND state IN ('queued','held')")
         self.db.execute("CREATE TRIGGER IF NOT EXISTS release_item_requirements_no_update BEFORE UPDATE OF policy_requirements ON release_items WHEN NEW.policy_requirements!=OLD.policy_requirements BEGIN SELECT RAISE(ABORT,'release requirements identity is immutable'); END")
+        # Backfill only the identity already represented by the legacy anchor.
+        # Do not infer commits from head/target SHAs or repair conflicting rows.
+        for row in self.db.execute("SELECT id,pr_identity FROM release_items WHERE pr_identity IS NOT NULL").fetchall():
+            encoded = json.dumps({"type":"pull_request","identity":row["pr_identity"],"authorization":None}, sort_keys=True, separators=(",", ":"))
+            self.db.execute("INSERT OR IGNORE INTO release_identity_members(item_id,ordinal,member_type,identity,authorization,identity_sha256) VALUES(?,0,'pull_request',?,NULL,?)",
+                            (row["id"], row["pr_identity"], hashlib.sha256(encoded.encode()).hexdigest()))
 
     @staticmethod
     def _canonical(value):
@@ -322,10 +385,62 @@ class ReleaseCoordinator:
         if not isinstance(project_id, str) or not project_id.strip(): raise ValueError("project_id is required")
         requested = self._domains(payload.get("domains"))
         pr = payload.get("pr_identity")
-        if type(pr) is not str or not re.fullmatch(r"[a-z0-9._-]+/[a-z0-9._-]+#[1-9][0-9]*", pr): raise ValueError("pr_identity must be canonical owner/repository#number")
-        pr_repo = pr.rsplit("#", 1)[0]
-        if not any(d == "repository:" + pr_repo or d.startswith("repository:" + pr_repo + "/") for d in requested):
-            raise ValueError("PR repository must be covered by the authoritative repository policy")
+        members = payload.get("identity_members")
+        if members is None:
+            if type(pr) is not str or not re.fullmatch(r"[a-z0-9._-]+/[a-z0-9._-]+#[1-9][0-9]*", pr): raise ValueError("pr_identity must be canonical owner/repository#number")
+            normalized_members = [{"type":"pull_request", "identity":pr, "authorization":None, "head_sha":None}]
+        else:
+            if type(members) is not list or not members: raise ValueError("identity_members must be a non-empty ordered list")
+            normalized_members, seen_members = [], set()
+            for member in members:
+                if type(member) is not dict or type(member.get("type")) is not str or member.get("type") not in {"pull_request", "commit"}:
+                    raise ValueError("identity member must be a typed pull_request or commit")
+                member_type, identity = member["type"], member.get("identity")
+                if member_type == "pull_request":
+                    if type(identity) is not str or not re.fullmatch(r"[a-z0-9._-]+/[a-z0-9._-]+#[1-9][0-9]*", identity):
+                        raise ValueError("pull request identity must be canonical owner/repository#number")
+                    authorization = None
+                else:
+                    if type(identity) is not str or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", identity):
+                        raise ValueError("commit identity must be an exact lowercase SHA")
+                    authorization = member.get("authorization")
+                    if type(authorization) is not dict or type(authorization.get("type")) is not str or authorization.get("type") not in {"direct_commit", "revert"} or type(authorization.get("reference")) is not str or not authorization["reference"].strip() or authorization["reference"] != authorization["reference"].strip() or len(authorization["reference"]) > 256:
+                        raise ValueError("commit members require explicit direct_commit or revert authorization and a stable reference")
+                    authorization = {"type":authorization["type"], "reference":authorization["reference"]}
+                if (member_type,identity) in seen_members: raise ValueError("duplicate release identity member")
+                seen_members.add((member_type,identity))
+                head_sha = member.get("head_sha") if member_type == "pull_request" else None
+                if head_sha is not None and (type(head_sha) is not str or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}",head_sha)):
+                    raise ValueError("PR member head_sha must be an exact lowercase commit SHA")
+                normalized_member={"type":member_type,"identity":identity,"authorization":authorization}
+                if head_sha is not None:
+                    normalized_member["head_sha"]=head_sha
+                normalized_members.append(normalized_member)
+            prs = [m["identity"] for m in normalized_members if m["type"] == "pull_request"]
+            if not prs and not any(m["type"] == "commit" for m in normalized_members):
+                raise ValueError("release identity requires at least one PR or authorized commit")
+            if prs:
+                if pr is None: pr = prs[0]
+                if pr != prs[0]: raise ValueError("pr_identity must equal the first ordered pull request member")
+            elif pr is not None:
+                raise ValueError("commit-only identity cannot declare a PR anchor")
+        if len([m for m in normalized_members if m["type"] == "pull_request"]) > 1:
+            for member in normalized_members:
+                if member["type"] == "pull_request" and member.get("head_sha") is None:
+                    raise ValueError("every PR in a multi-member batch requires an exact head_sha")
+            first_pr = next(m for m in normalized_members if m["type"] == "pull_request")
+            if first_pr["head_sha"] != payload.get("head_sha"):
+                raise ValueError("first PR member head_sha must match the candidate head_sha")
+        elif len([m for m in normalized_members if m["type"] == "pull_request"]) == 1:
+            first_pr = next(m for m in normalized_members if m["type"] == "pull_request")
+            if first_pr.get("head_sha") is not None and first_pr["head_sha"] != payload.get("head_sha"):
+                raise ValueError("PR member head_sha must match the candidate head_sha")
+        for member in normalized_members:
+            if member["type"] == "pull_request":
+                repo = member["identity"].rsplit("#", 1)[0]
+                if not any(d == "repository:" + repo or d.startswith("repository:" + repo + "/") for d in requested):
+                    raise ValueError("every PR repository must be covered by the authoritative repository policy")
+        identity_keys = [(m["type"],m["identity"]) for m in normalized_members]
         for field in ("head_sha", "target_sha"):
             if type(payload.get(field)) is not str or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", payload[field]): raise ValueError(f"{field} must be an exact lowercase commit SHA")
         if hold_reason is not None and (not isinstance(hold_reason, str) or not hold_reason.strip()): raise ValueError("hold reason is required")
@@ -334,16 +449,31 @@ class ReleaseCoordinator:
         deps = sorted(set(dep_values))
         if any(not isinstance(d, str) or not d for d in deps): raise ValueError("invalid dependency")
         if len(deps) != len(dep_values): raise ValueError("duplicate dependencies")
-        encoded = json.dumps({**payload, "domains": requested}, sort_keys=True, separators=(",", ":")); item_id = str(uuid.uuid4())
+        canonical_payload = {**payload, "domains": requested}
+        if "identity_members" in payload:
+            canonical_payload["identity_members"] = normalized_members
+            if pr is None:
+                canonical_payload.pop("pr_identity", None)
+            else:
+                canonical_payload["pr_identity"] = pr
+        encoded = json.dumps(canonical_payload, sort_keys=True, separators=(",", ":")); item_id = str(uuid.uuid4())
         self.db.execute("BEGIN IMMEDIATE")
         try:
             existing = self.db.execute("SELECT id,payload,admission_priority,dependencies,admission_hold_reason,admission_identity_known FROM release_items WHERE idempotency_key=?", (idempotency_key,)).fetchone()
-            duplicate_prs = self.db.execute("SELECT idempotency_key,payload,admission_priority,dependencies,admission_hold_reason,admission_identity_known,id FROM release_items WHERE pr_identity=? ORDER BY created,id", (pr,)).fetchall()
+            duplicate_prs = self.db.execute("SELECT idempotency_key,payload,admission_priority,dependencies,admission_hold_reason,admission_identity_known,id FROM release_items WHERE pr_identity=? ORDER BY created,id", (pr,)).fetchall() if pr else []
             if len(duplicate_prs) > 1: raise ValueError("PR admission evidence is ambiguous; manual review required")
             if existing:
                 if not existing["admission_identity_known"]: raise ValueError("existing admission identity is unknown; manual review required")
-                if not duplicate_prs or duplicate_prs[0]["id"] != existing["id"]: raise ValueError("idempotency and PR admission evidence conflict; manual review required")
+                if pr and (not duplicate_prs or duplicate_prs[0]["id"] != existing["id"]): raise ValueError("idempotency and PR admission evidence conflict; manual review required")
                 if (existing["payload"], existing["admission_priority"], existing["dependencies"], existing["admission_hold_reason"]) != (encoded, priority, json.dumps(deps), hold_reason): raise ValueError("idempotency key reused with different request")
+                stored_members = self.db.execute("SELECT member_type,identity,authorization,head_sha FROM release_identity_members WHERE item_id=? ORDER BY ordinal",(existing["id"],)).fetchall()
+                expected_members = [(m["type"],m["identity"],json.dumps(m["authorization"],sort_keys=True,separators=(",",":")) if m["authorization"] else None,m.get("head_sha")) for m in normalized_members]
+                if [tuple(row) for row in stored_members] != expected_members:
+                    raise ValueError("idempotent replay conflicts with durable identity membership; manual review required")
+                for member_type, identity in identity_keys:
+                    conflicts = self.db.execute("SELECT DISTINCT item_id FROM release_identity_members WHERE member_type=? AND identity=? AND item_id!=?",(member_type,identity,existing["id"])).fetchall()
+                    if conflicts:
+                        raise ValueError("release identity member already belongs to different work; manual review required")
                 self.db.commit(); return existing["id"]
             duplicate_pr = duplicate_prs[0] if duplicate_prs else None
             if duplicate_pr:
@@ -351,6 +481,10 @@ class ReleaseCoordinator:
                 if (duplicate_pr["payload"], duplicate_pr["admission_priority"], duplicate_pr["dependencies"], duplicate_pr["admission_hold_reason"]) == (encoded, priority, json.dumps(deps), hold_reason):
                     self.db.commit(); return duplicate_pr["id"]
                 raise ValueError("PR already has release work; idempotency key cannot create another item")
+            for member_type, identity in identity_keys:
+                conflicts = self.db.execute("SELECT DISTINCT item_id FROM release_identity_members WHERE member_type=? AND identity=?",(member_type,identity)).fetchall()
+                if conflicts:
+                    raise ValueError("release identity member already belongs to different work; manual review required")
             policy = self.db.execute("SELECT version,domains,requirements FROM release_project_policies WHERE project_id=?", (project_id,)).fetchone()
             if policy is None: raise ValueError("project has no registered release policy")
             authoritative = json.loads(policy["domains"])
@@ -363,6 +497,11 @@ class ReleaseCoordinator:
             now = self.clock(); state = "held" if hold_reason else "queued"
             enqueue_order = self.db.execute("SELECT COALESCE(MAX(enqueue_order),0)+1 FROM release_items").fetchone()[0]
             self.db.execute("INSERT INTO release_items(id,idempotency_key,payload,state,priority,admission_priority,created,updated,hold_reason,dependencies,pr_identity,policy_version,policy_domains,policy_requirements,enqueue_order,admission_hold_reason,admission_identity_known) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (item_id,idempotency_key,encoded,state,priority,priority,now,now,hold_reason,json.dumps(deps),pr,policy["version"],policy["domains"],policy["requirements"],enqueue_order,hold_reason,1))
+            for ordinal, member in enumerate(normalized_members):
+                member_encoded = json.dumps(member, sort_keys=True, separators=(",", ":"))
+                authorization_json = json.dumps(member["authorization"],sort_keys=True,separators=(",",":")) if member["authorization"] else None
+                self.db.execute("INSERT INTO release_identity_members(item_id,ordinal,member_type,identity,authorization,identity_sha256,head_sha) VALUES(?,?,?,?,?,?,?)",
+                                (item_id, ordinal, member["type"], member["identity"], authorization_json, hashlib.sha256(member_encoded.encode()).hexdigest(),member.get("head_sha")))
             self._audit("enqueued", item_id, {"payload_sha256": hashlib.sha256(encoded.encode()).hexdigest(), "policy_version": policy["version"], "state": state})
             self.db.commit(); return item_id
         except BaseException: self.db.rollback(); raise
@@ -810,6 +949,19 @@ class ReleaseCoordinator:
         ci_body=json.loads(by_op["fixture_ci_observation"]["body"])
         if readiness_body.get("outcome") != "accepted":
             return False
+        pr_members=self.db.execute("SELECT identity,head_sha FROM release_identity_members WHERE item_id=? AND member_type='pull_request' ORDER BY ordinal",(item["id"],)).fetchall()
+        recorded_members=requests["fixture_github_readiness"].get("member_readiness")
+        if len(pr_members)>1:
+            expected_members=[{"pr_identity":r["identity"],"head_sha":r["head_sha"],"snapshot_sha256":None} for r in pr_members]
+            if type(recorded_members) is not list or len(recorded_members)!=len(expected_members):
+                return False
+            if any(type(got) is not dict or (got.get("pr_identity"),got.get("head_sha"))!=(want["pr_identity"],want["head_sha"])
+                   or type(got.get("snapshot_sha256")) is not str or not re.fullmatch(r"[0-9a-f]{64}",got["snapshot_sha256"])
+                   for got,want in zip(recorded_members,expected_members)):
+                return False
+        elif recorded_members is not None and (type(recorded_members) is not list or len(recorded_members)!=1 or
+                (recorded_members[0].get("pr_identity"),recorded_members[0].get("head_sha"))!=(pr_members[0]["identity"],payload["head_sha"])):
+            return False
         if terminal_state == "failed":
             # A known failed CI or production check is terminal only when all
             # preceding required stages succeeded and the failed result is exact.
@@ -853,7 +1005,244 @@ class ReleaseCoordinator:
             return False
         return True
 
-    def claim(self, owner, domains, *, generation=1, token=None):
+    def _verification_identity(self, item):
+        """Digest the immutable candidate and policy identity a verifier must bind."""
+        members = self.db.execute(
+            "SELECT ordinal,member_type,identity,authorization,identity_sha256,head_sha FROM release_identity_members WHERE item_id=? ORDER BY ordinal",
+            (item["id"],),
+        ).fetchall()
+        if not members or [m["ordinal"] for m in members] != list(range(len(members))):
+            raise ValueError("candidate identity membership is incomplete; manual review required")
+        identity = {"item_id": item["id"], "payload_sha256": hashlib.sha256(item["payload"].encode()).hexdigest(),
+            "policy_version": item["policy_version"], "policy_domains": item["policy_domains"],
+            "policy_requirements": item["policy_requirements"], "members": [dict(m) for m in members]}
+        return hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    def verification_eligibility(self, item_id):
+        """Report explicit eligibility/dependency state without changing the queue."""
+        item = self.db.execute("SELECT * FROM release_items WHERE id=?", (item_id,)).fetchone()
+        if item is None:
+            return {"item_id": item_id, "state": "unavailable", "reason": "unknown_item"}
+        if item["hold_reason"]:
+            return {"item_id": item_id, "state": "held", "reason": "hold_active"}
+        if item["state"] != "queued":
+            return {"item_id": item_id, "state": "ineligible", "reason": "release_state_" + item["state"]}
+        policy = self.db.execute("SELECT version,domains,requirements FROM release_project_policies WHERE project_id=?",
+                                 (json.loads(item["payload"]).get("project_id"),)).fetchone()
+        if (policy is None or (policy["version"], policy["domains"], policy["requirements"]) !=
+                (item["policy_version"], item["policy_domains"], item["policy_requirements"])):
+            return {"item_id": item_id, "state": "blocked", "reason": "policy_changed"}
+        deps = json.loads(item["dependencies"])
+        def reaches(start, target, visiting):
+            if start == target:
+                return True
+            if start in visiting:
+                return False
+            visiting = visiting | {start}
+            node = self.db.execute("SELECT dependencies FROM release_items WHERE id=?", (start,)).fetchone()
+            if node is None:
+                return False
+            try:
+                children = json.loads(node["dependencies"])
+                if type(children) is not list or any(type(child) is not str for child in children):
+                    return True
+            except (TypeError, json.JSONDecodeError):
+                return True
+            return any(reaches(child, target, visiting) for child in children)
+        if any(reaches(dep, item_id, set()) for dep in deps):
+            return {"item_id": item_id, "state": "blocked", "reason": "dependency_cycle"}
+        states = []
+        for dep_id in deps:
+            dep = self.db.execute("SELECT state,dependencies FROM release_items WHERE id=?", (dep_id,)).fetchone()
+            if dep is None:
+                return {"item_id": item_id, "state": "blocked", "reason": "dependency_missing", "dependency_id": dep_id}
+            if dep["state"] in {"failed", "cancelled", "needs_review"}:
+                return {"item_id": item_id, "state": "blocked", "reason": "dependency_unavailable", "dependency_id": dep_id}
+            states.append(dep["state"])
+        if any(state != "accepted" for state in states):
+            return {"item_id": item_id, "state": "waiting", "reason": "dependencies_pending"}
+        if self.db.execute("SELECT 1 FROM release_verification_attempts WHERE item_id=? AND state='verifying'", (item_id,)).fetchone():
+            return {"item_id": item_id, "state": "verifying", "reason": "verification_lease_active"}
+        latest = self.db.execute("SELECT state FROM release_verification_attempts WHERE item_id=? ORDER BY verification_attempt DESC LIMIT 1", (item_id,)).fetchone()
+        if latest and latest["state"] in {"failed", "needs_review"}:
+            return {"item_id": item_id, "state": "blocked", "reason": "prior_verification_" + latest["state"]}
+        if latest and latest["state"] == "verified":
+            return {"item_id": item_id, "state": "verified", "reason": "verification_evidence_frozen"}
+        return {"item_id": item_id, "state": "eligible", "reason": "ready"}
+
+    def claim_verifications(self, owner, *, generation=1, token=None, limit=1):
+        """Atomically lease up to ``limit`` independent verification jobs.
+
+        Verification leases never acquire release_locks and are never reclaimed
+        based on age. An interrupted attempt requires explicit review.
+        """
+        if not self.enabled:
+            raise ValueError("release shadow mode is disabled")
+        if type(owner) is not str or not owner.strip() or type(generation) is not int or generation < 1:
+            raise ValueError("owner and positive integer generation required")
+        if type(limit) is not int or not 1 <= limit <= 20:
+            raise ValueError("verification capacity must be an integer from 1 to 20")
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            self._assert_not_stopped()
+            if self.supervisor_engine is None:
+                raise ValueError("verification authority requires the Engine supervisor registry")
+            auth = self.db.execute("SELECT project_id FROM supervisors WHERE id=?", (owner,)).fetchone()
+            if not auth or not self._authorized_owner(owner, generation, auth["project_id"], token):
+                raise ValueError("verification claim requires the current authenticated supervisor generation")
+            now = self.clock()
+            active = self.db.execute("SELECT COUNT(*) FROM release_verification_attempts WHERE owner=? AND generation=? AND state='verifying'", (owner,generation)).fetchone()[0]
+            available = max(0, limit-active)
+            if not available:
+                self.db.commit()
+                return []
+            rows = self.db.execute("SELECT * FROM release_items WHERE state='queued' ORDER BY enqueue_order").fetchall()
+            rows = sorted(rows, key=lambda r: (-(r["priority"] + min(self.MAX_AGING_STEPS,
+                int(max(0, now-r["created"])/self.aging_seconds))), r["enqueue_order"]))
+            selected = []
+            for row in rows:
+                payload = json.loads(row["payload"])
+                if payload.get("project_id") != auth["project_id"] or not self._authorized_owner(owner, generation, payload["project_id"], token):
+                    continue
+                eligibility = self.verification_eligibility(row["id"])
+                if eligibility["state"] != "eligible":
+                    continue
+                attempt = self.db.execute("SELECT COALESCE(MAX(verification_attempt),0)+1 FROM release_verification_attempts WHERE item_id=?", (row["id"],)).fetchone()[0]
+                verification_id = str(uuid.uuid4())
+                identity_sha = self._verification_identity(row)
+                self.db.execute("INSERT INTO release_verification_attempts(verification_id,item_id,verification_attempt,owner,generation,state,created,heartbeat,base_sha,policy_version,identity_sha256) VALUES(?,?,?,?,?,'verifying',?,?,?,?,?)",
+                    (verification_id,row["id"],attempt,owner,generation,now,now,payload["target_sha"],row["policy_version"],identity_sha))
+                self._audit("verification_leased", row["id"], {"verification_id":verification_id,"verification_attempt":attempt,
+                    "owner":owner,"generation":generation,"base_sha":payload["target_sha"],"policy_version":row["policy_version"],
+                    "activation_lock_acquired":False})
+                selected.append({"verification_id":verification_id,"item_id":row["id"],"verification_attempt":attempt,
+                    "owner":owner,"generation":generation,"base_sha":payload["target_sha"],
+                    "policy_version":row["policy_version"],"identity_sha256":identity_sha,
+                    "activation_lock_acquired":False})
+                if len(selected) >= available:
+                    break
+            self.db.commit()
+            return selected
+        except BaseException:
+            self.db.rollback()
+            raise
+
+    def heartbeat_verification(self, verification_id, owner, generation, *, token=None):
+        if not self.enabled:
+            raise ValueError("release shadow mode is disabled")
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            self._assert_not_stopped()
+            row = self.db.execute("SELECT v.*,i.payload FROM release_verification_attempts v JOIN release_items i ON i.id=v.item_id WHERE v.verification_id=?", (verification_id,)).fetchone()
+            if row is None or (row["state"],row["owner"],row["generation"]) != ("verifying",owner,generation):
+                raise ValueError("stale or mismatched verification owner")
+            project = json.loads(row["payload"])["project_id"]
+            if not self._authorized_owner(owner,generation,project,token):
+                raise ValueError("verification heartbeat requires the current authenticated supervisor generation")
+            self.db.execute("UPDATE release_verification_attempts SET heartbeat=? WHERE verification_id=? AND state='verifying'", (self.clock(),verification_id))
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
+
+    def review_verification(self, verification_id, *, actor, reason):
+        """Fence an interrupted verification as ambiguous; never make it claimable again."""
+        if not self.enabled:
+            raise ValueError("release shadow mode is disabled")
+        if type(actor) is not str or not actor.strip() or type(reason) is not str or not reason.strip():
+            raise ValueError("trusted-local actor and explicit review reason are required")
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            row=self.db.execute("SELECT item_id,verification_attempt,state,owner,generation FROM release_verification_attempts WHERE verification_id=?",(verification_id,)).fetchone()
+            if row is None or row["state"] != "verifying":
+                raise ValueError("exact active verification attempt is required for review")
+            self.db.execute("UPDATE release_verification_attempts SET state='needs_review' WHERE verification_id=? AND state='verifying'",(verification_id,))
+            self._audit("verification_needs_review",row["item_id"],{"verification_id":verification_id,
+                "verification_attempt":row["verification_attempt"],"owner":row["owner"],"generation":row["generation"],
+                "actor":actor,"reason":reason,"replayed":False})
+            self.db.commit()
+            return {"verification_id":verification_id,"item_id":row["item_id"],"state":"needs_review","replay_permitted":False}
+        except BaseException:
+            self.db.rollback()
+            raise
+
+    def complete_verification(self, verification_id, owner, generation, *, token, evidence):
+        """Freeze caller supplied compatibility/CI evidence bound to this exact lease.
+
+        The result is advisory local evidence; this method grants no activation,
+        provider, merge, deployment, or acceptance authority.
+        """
+        sha_re = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
+        digest_re = re.compile(r"[0-9a-f]{64}\Z")
+        required_fields={"candidate_sha","candidate_tree_sha","candidate_binding","base_sha","policy_version","identity_sha256","artifact_sha256","compatibility","checks","inventory_sha256","environment_sha256","config_sha256","dependency_sha256","test_inventory"}
+        if not self.enabled or type(evidence) is not dict or set(evidence) != required_fields:
+            raise ValueError("enabled shadow mode and exact verification evidence fields are required")
+        if any(type(evidence.get(key)) is not str or not re.fullmatch(r"[0-9a-f]{64}",evidence[key]) for key in ("inventory_sha256","environment_sha256","config_sha256","dependency_sha256")):
+            raise ValueError("verification suite inventory and environment/config/dependency bindings must be exact SHA-256 values")
+        inventory=evidence["test_inventory"]
+        if type(inventory) is not list or not inventory:
+            raise ValueError("verification requires a non-empty exact test-case inventory")
+        names=[]
+        for case in inventory:
+            if type(case) is not dict or set(case)!={"name","result"} or type(case["name"]) is not str or not case["name"].strip() or case["result"]!="PASS":
+                raise ValueError("every frozen expected test case must have an exact name and PASS result")
+            names.append(case["name"])
+        if len(set(names))!=len(names): raise ValueError("frozen expected test-case inventory has duplicates")
+        inv_digest=hashlib.sha256(json.dumps(inventory,sort_keys=True,separators=(",",":"),ensure_ascii=False).encode()).hexdigest()
+        if inv_digest!=evidence["inventory_sha256"]: raise ValueError("test inventory digest does not bind the exact frozen test-case inventory")
+        if any(type(evidence.get(key)) is not str for key in ("candidate_sha","candidate_tree_sha","base_sha","policy_version","identity_sha256","artifact_sha256")):
+            raise ValueError("verification evidence identity fields must be strings")
+        if not sha_re.fullmatch(evidence["candidate_sha"]) or not sha_re.fullmatch(evidence["candidate_tree_sha"]) or not sha_re.fullmatch(evidence["base_sha"]) or not digest_re.fullmatch(evidence["identity_sha256"]) or not digest_re.fullmatch(evidence["artifact_sha256"]):
+            raise ValueError("verification evidence requires exact lowercase candidate, tree, base, identity, and artifact SHA values")
+        binding=evidence["candidate_binding"]
+        if (type(binding) is not dict or set(binding)!={"source","evidence_id","candidate_sha","tree_sha"}
+                or any(type(binding.get(k)) is not str or not binding[k].strip() for k in ("source","evidence_id"))
+                or (binding.get("candidate_sha"),binding.get("tree_sha"))!=(evidence["candidate_sha"],evidence["candidate_tree_sha"])):
+            raise ValueError("candidate binding must explicitly bind the exact candidate commit and tree")
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            row = self.db.execute("SELECT v.*,i.* FROM release_verification_attempts v JOIN release_items i ON i.id=v.item_id WHERE v.verification_id=?", (verification_id,)).fetchone()
+            if row is None or (row["state"],row["owner"],row["generation"]) != ("verifying",owner,generation):
+                raise ValueError("stale or mismatched verification attempt")
+            payload = json.loads(row["payload"])
+            if not self._authorized_owner(owner,generation,payload["project_id"],token):
+                raise ValueError("verification completion requires current authenticated supervisor generation")
+            self._assert_policy_and_hold(row)
+            identity_sha = self._verification_identity(row)
+            if (evidence["base_sha"],evidence["policy_version"],evidence["identity_sha256"]) != (row["base_sha"],row["policy_version"],identity_sha):
+                raise ValueError("verification evidence is stale or bound to a changed base, policy, or candidate")
+            compatibility = evidence["compatibility"]
+            if type(compatibility) is not dict or set(compatibility) != {"state","source","evidence_id"} or compatibility.get("state") != "compatible" or any(type(compatibility.get(k)) is not str or not compatibility[k].strip() for k in ("source","evidence_id")):
+                raise ValueError("compatibility evidence must be explicit and sourced")
+            requirements = json.loads(row["policy_requirements"])
+            checks = evidence["checks"]
+            if type(checks) is not list:
+                raise ValueError("mandatory CI checks must be an ordered list")
+            by_name = {}
+            for check in checks:
+                if type(check) is not dict or set(check) != {"name","status","source","run_id","candidate_sha","base_sha"}:
+                    raise ValueError("each CI check requires exact name, result, source, run, candidate, and base fields")
+                name = check["name"]
+                if type(name) is not str or name in by_name or check["status"] != "success" or any(type(check[k]) is not str or not check[k].strip() for k in ("source","run_id")) or (check["candidate_sha"],check["base_sha"]) != (evidence["candidate_sha"],evidence["base_sha"]):
+                    raise ValueError("mandatory CI check is failed, duplicate, unsourced, or stale")
+                by_name[name] = check
+            if set(by_name) != set(requirements["required_checks"]):
+                raise ValueError("verification must include exactly every policy-mandated CI check")
+            encoded = json.dumps(evidence,sort_keys=True,separators=(",",":"))
+            digest = hashlib.sha256(encoded.encode()).hexdigest()
+            self.db.execute("UPDATE release_verification_attempts SET state='verified',artifact_sha256=?,evidence_json=?,evidence_sha256=? WHERE verification_id=? AND state='verifying'",
+                (evidence["artifact_sha256"],encoded,digest,verification_id))
+            self._audit("verification_completed",row["id"],{"verification_id":verification_id,"verification_attempt":row["verification_attempt"],
+                "candidate_sha":evidence["candidate_sha"],"base_sha":evidence["base_sha"],"policy_version":row["policy_version"],
+                "evidence_sha256":digest,"activation_lock_acquired":False,"activation_authorized":False})
+            self.db.commit()
+            return {"verification_id":verification_id,"item_id":row["id"],"state":"verified","evidence_sha256":digest,
+                "activation_lock_acquired":False,"activation_authorized":False,"provider_authority":False}
+        except BaseException:
+            self.db.rollback()
+            raise
+
+    def claim(self, owner, domains, *, generation=1, token=None, _require_verified_candidate=False):
         if not self.enabled: return None
         if type(owner) is not str or not owner.strip() or type(generation) is not int or generation < 1: raise ValueError("owner and positive integer generation required")
         scope = self._domains(domains); self.db.execute("BEGIN IMMEDIATE")
@@ -883,11 +1272,63 @@ class ReleaseCoordinator:
                 if policy is None or policy["version"] != row["policy_version"] or policy["domains"] != row["policy_domains"] or policy["requirements"] != row["policy_requirements"] or json.loads(row["payload"])["domains"] != json.loads(policy["domains"]):
                     self._transition(row["id"], "held", reason="policy snapshot changed; explicit review required"); continue
                 candidate = json.loads(row["policy_domains"])
+                project_id = json.loads(row["payload"])["project_id"]
+                evidence_policy = self.db.execute("SELECT version,policy_sha256 FROM release_evidence_gate_policy WHERE project_id=?", (project_id,)).fetchone()
+                # A frozen verification row contains claimant-supplied
+                # observations. It can be useful for review, but cannot by
+                # itself authorize activation. The explicit verified-candidate
+                # path always requires a configured evidence policy and its
+                # independently injected evidence boundary to pass below.
+                if _require_verified_candidate and evidence_policy is None:
+                    continue
+                # Once explicitly enabled for a project, the legacy claim path
+                # cannot acquire activation locks for that project's candidates.
+                if evidence_policy and not _require_verified_candidate:
+                    continue
+                if evidence_policy and evidence_policy["version"] != row["policy_version"]:
+                    continue
                 if not self._covers(scope, candidate): continue
                 deps = [self.db.execute("SELECT state FROM release_items WHERE id=?", (d,)).fetchone() for d in json.loads(row["dependencies"])]
                 if any(d is None or d[0] in {"failed", "cancelled", "needs_review"} for d in deps):
                     self._transition(row["id"], "held", reason="dependency unavailable"); continue
                 if any(d[0] != "accepted" for d in deps): continue
+                # The verified-candidate mode is explicit per invocation. It is
+                # fail-closed and never adopts legacy active ownership.
+                if _require_verified_candidate:
+                    verification=self.db.execute("SELECT verification_attempt,generation,state,base_sha,policy_version,identity_sha256,evidence_json,evidence_sha256,artifact_sha256 FROM release_verification_attempts WHERE item_id=? ORDER BY verification_attempt DESC LIMIT 1",(row["id"],)).fetchone()
+                    identity=self._verification_identity(row)
+                    if (verification is None or verification["state"]!="verified" or verification["generation"]!=generation
+                            or verification["base_sha"]!=json.loads(row["payload"])["target_sha"]
+                            or verification["policy_version"]!=row["policy_version"] or verification["identity_sha256"]!=identity
+                            or not verification["artifact_sha256"] or not verification["evidence_json"]):
+                        continue
+                    frozen=json.loads(verification["evidence_json"])
+                    frozen_digest=hashlib.sha256(json.dumps(frozen,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+                    if frozen_digest!=verification["evidence_sha256"]:
+                        continue
+                    if (frozen.get("base_sha"),frozen.get("policy_version"),frozen.get("identity_sha256"))!=(json.loads(row["payload"])["target_sha"],row["policy_version"],identity):
+                        continue
+                    binding=frozen.get("candidate_binding",{})
+                    if (binding.get("candidate_sha"),binding.get("tree_sha"))!=(frozen.get("candidate_sha"),frozen.get("candidate_tree_sha")):
+                        continue
+                    if evidence_policy:
+                        identity_payload=json.loads(row["payload"])
+                        pr_identity=identity_payload.get("pr_identity")
+                        repositories=[d.split(":",1)[1] for d in json.loads(row["policy_domains"]) if d.startswith("repository:")]
+                        repo=pr_identity.rsplit("#",1)[0] if type(pr_identity) is str and "#" in pr_identity else repositories[0] if len(repositories)==1 else None
+                        if repo is None or repo not in repositories:
+                            continue
+                        candidate_identity = {"repository":repo,"project_id":project_id,
+                            "head":frozen.get("candidate_sha"),"base":frozen.get("base_sha"),"tree":frozen.get("candidate_tree_sha"),
+                            "manifest_sha256":frozen.get("manifest_sha256")}
+                        frozen_bindings={k:frozen.get(k) for k in ("inventory_sha256","environment_sha256","config_sha256","dependency_sha256")}
+                        frozen_bindings["tests"]=frozen.get("test_inventory")
+                        frozen_bindings["artifact_sha256"]=verification["artifact_sha256"]
+                        evaluated = self.evidence_ledger.evaluate(item_id=row["id"],attempt=verification["verification_attempt"],generation=generation,
+                            candidate=candidate_identity,policy_version=evidence_policy["version"],policy_sha256=evidence_policy["policy_sha256"],
+                            frozen_verification=frozen_bindings,activated=False)
+                        if evaluated["state"] != "PASS" or not evaluated.get("trusted_execution") or not evaluated.get("promotion_eligible"):
+                            continue
                 if any(self._overlap(c, lock) for c in candidate for lock in locks): continue
                 selected = row; break
             if selected is None: self.db.commit(); return None
@@ -959,6 +1400,78 @@ class ReleaseCoordinator:
             self.db.commit(); return changed
         except BaseException:
             self.db.rollback(); raise
+
+    def claim_verified_candidate(self, owner, domains, *, generation=1, token=None):
+        """Atomically activate the next compatible, fully verified candidate.
+
+        This explicit mode uses the established activation locks and ambiguity
+        fences. Existing intents are never migrated or adopted.
+        """
+        return self.claim(owner,domains,generation=generation,token=token,_require_verified_candidate=True)
+
+    def configure_evidence_gate(self, project_id, *, version, requirements):
+        if not self.enabled:
+            raise ValueError("release shadow mode is disabled")
+        if self.supervisor_engine is None or not self.db.execute("SELECT 1 FROM projects WHERE id=?",(project_id,)).fetchone():
+            raise ValueError("evidence gate requires an explicitly registered project")
+        release_policy=self.db.execute("SELECT version FROM release_project_policies WHERE project_id=?",(project_id,)).fetchone()
+        if not release_policy or release_policy["version"]!=version:
+            raise ValueError("evidence gate version must equal the exact registered release policy version")
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            result=self.evidence_ledger.set_gate_policy(project_id,version=version,requirements=requirements)
+            self._audit("release_evidence_gate_configured",None,{"project_id":project_id,"version":version,"policy_sha256":result["policy_sha256"]})
+            self.db.commit(); return result
+        except BaseException:
+            self.db.rollback(); raise
+
+    def record_stage_evidence(self, record):
+        if not self.enabled:
+            raise ValueError("release shadow mode is disabled")
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            if record.get("stage")=="production_acceptance":
+                item=self.db.execute("SELECT state,attempt FROM release_items WHERE id=?",(record.get("item_id"),)).fetchone()
+                if not item or item["attempt"]<1 or item["state"] not in {"intent","accepted","failed"}:
+                    raise ValueError("production acceptance cannot be recorded before durable activation")
+            result=self.evidence_ledger.record(record)
+            self._audit("release_stage_evidence_recorded",record["item_id"],{"record_id":result["record_id"],"stage":record["stage"],"evidence_sha256":result["evidence_sha256"],"duplicate":result["duplicate"]})
+            self.db.commit(); return result
+        except BaseException:
+            self.db.rollback(); raise
+
+    def evaluate_stage_evidence(self, *, item_id, attempt, generation, candidate):
+        row=self.db.execute("SELECT version,policy_sha256 FROM release_evidence_gate_policy WHERE project_id=?",(candidate.get("project_id"),)).fetchone()
+        if not row:
+            return {"state":"BLOCKED","reason":"registered_gate_policy_unavailable","item_id":item_id}
+        verification=self.db.execute("SELECT state,verification_attempt,generation,artifact_sha256,evidence_json,evidence_sha256 FROM release_verification_attempts WHERE item_id=? AND verification_attempt=?",(item_id,attempt)).fetchone()
+        if not verification or verification["state"]!="verified" or verification["generation"]!=generation or not verification["evidence_json"]:
+            return {"state":"BLOCKED","reason":"exact_frozen_verification_unavailable","item_id":item_id}
+        try:
+            frozen=json.loads(verification["evidence_json"])
+            if hashlib.sha256(json.dumps(frozen,sort_keys=True,separators=(",",":")).encode()).hexdigest()!=verification["evidence_sha256"]: raise ValueError()
+            itemrow=self.db.execute("SELECT * FROM release_items WHERE id=?",(item_id,)).fetchone()
+            if not itemrow: raise ValueError()
+            if itemrow["state"] not in {"queued","intent","accepted","failed"}:
+                return {"state":"BLOCKED","reason":"candidate_not_activation_eligible","item_id":item_id}
+            try:
+                self._assert_policy_and_hold(itemrow)
+            except ValueError:
+                return {"state":"BLOCKED","reason":"release_policy_changed_or_hold_active","item_id":item_id}
+            payload=json.loads(itemrow["payload"]); pr=payload.get("pr_identity")
+            repositories=[d.split(":",1)[1] for d in json.loads(self.db.execute("SELECT policy_domains FROM release_items WHERE id=?",(item_id,)).fetchone()[0]) if d.startswith("repository:")]
+            repo=pr.rsplit("#",1)[0] if type(pr) is str and "#" in pr else repositories[0] if len(repositories)==1 else None
+            expected_candidate={"repository":repo,"project_id":payload.get("project_id"),"head":frozen.get("candidate_sha"),"base":frozen.get("base_sha"),"tree":frozen.get("candidate_tree_sha"),"manifest_sha256":frozen.get("manifest_sha256")}
+            if candidate!=expected_candidate: raise ValueError()
+            bindings={k:frozen.get(k) for k in ("inventory_sha256","environment_sha256","config_sha256","dependency_sha256")}
+            bindings["tests"]=frozen.get("test_inventory")
+            bindings["artifact_sha256"]=verification["artifact_sha256"]
+            item=self.db.execute("SELECT state FROM release_items WHERE id=?",(item_id,)).fetchone()
+            activated=bool(item and item["state"] in {"intent","accepted","failed"})
+        except (TypeError,ValueError,KeyError):
+            return {"state":"BLOCKED","reason":"frozen_verification_bindings_malformed","item_id":item_id}
+        return self.evidence_ledger.evaluate(item_id=item_id,attempt=attempt,generation=generation,candidate=candidate,
+            policy_version=row["version"],policy_sha256=row["policy_sha256"],frozen_verification=bindings,activated=activated)
 
     def reconciliation_tick(self, *, limit=100, actor="release-tick", _receipt=None):
         """Run one bounded local timer pass; no provider fetch or outcome inference.
@@ -1071,6 +1584,171 @@ class ReleaseCoordinator:
         except BaseException:
             self.db.rollback(); raise
         return output
+
+    def record_schedule_cause(self, item_id, attempt, generation, *, owner=None, token=None, cause_type, cause_id):
+        """Append a durable scheduling cause for one exact offline candidate attempt.
+
+        This records convergence only. It does not claim the item, run provider
+        work, authorize a merge, or alter release state.
+        """
+        if not self.enabled:
+            raise ValueError("release shadow mode is disabled; offline cause receipts require explicit shadow enablement")
+        if type(item_id) is not str or not item_id or type(attempt) is not int or attempt < 0 or type(generation) is not int or generation < 1:
+            raise ValueError("exact candidate item, non-negative attempt, and generation are required")
+        if type(cause_type) is not str or cause_type not in {"threshold", "daily", "manual"} or type(cause_id) is not str or not cause_id.strip() or len(cause_id) > 256:
+            raise ValueError("cause requires threshold, daily, or manual type and a stable cause ID")
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            self._assert_not_stopped()
+            item = self.db.execute("SELECT * FROM release_items WHERE id=?",(item_id,)).fetchone()
+            if item is None or item["attempt"] != attempt or item["generation"] != generation:
+                raise ValueError("candidate attempt or generation is stale; cause was not recorded")
+            if item["state"] not in {"queued","intent"}:
+                raise ValueError("held, review, or terminal candidate cannot receive scheduling causes")
+            project_id = json.loads(item["payload"]).get("project_id")
+            if not self._authorized_owner(owner, generation, project_id, token):
+                raise ValueError("schedule cause requires the current authenticated supervisor generation")
+            if item["state"] == "intent":
+                if (item["owner"], item["generation"]) != (owner, generation):
+                    raise ValueError("schedule cause requires exact current item ownership")
+                self._assert_live_owner(item, owner, generation)
+                self._assert_policy_and_hold(item)
+                now = self.clock()
+                heartbeat_anchor = item["heartbeat"] if item["heartbeat"] is not None else item["intent_at"]
+                heartbeat_age = max(0, now - heartbeat_anchor) if heartbeat_anchor is not None else 0
+                elapsed = max(0, now - item["intent_at"]) if item["intent_at"] is not None else 0
+                if heartbeat_age >= self.stale_seconds or elapsed >= self.timeout_seconds:
+                    raise ValueError("stale or timed-out release attempt cannot receive scheduling causes")
+            elif item["owner"] is not None:
+                raise ValueError("queued schedule cause candidate has unexpected ownership")
+            policy = self.db.execute("SELECT version,domains,requirements FROM release_project_policies WHERE project_id=?",(json.loads(item["payload"]).get("project_id"),)).fetchone()
+            if policy is None or policy["version"] != item["policy_version"] or policy["domains"] != item["policy_domains"] or policy["requirements"] != item["policy_requirements"]:
+                raise ValueError("candidate policy identity is unavailable or changed")
+            members = self.db.execute("SELECT ordinal,member_type,identity,authorization,identity_sha256,head_sha FROM release_identity_members WHERE item_id=? ORDER BY ordinal",(item_id,)).fetchall()
+            if not members or [r["ordinal"] for r in members] != list(range(len(members))):
+                raise ValueError("candidate identity membership is incomplete; manual review required")
+            candidates = self.db.execute("SELECT attempt,generation,policy_version,identity_sha256 FROM release_schedule_candidates WHERE item_id=? ORDER BY attempt,generation",(item_id,)).fetchall()
+            if len(candidates) > 1:
+                raise ValueError("multiple durable schedule candidates exist for this item and generation; manual review required")
+            candidate = candidates[0] if candidates else None
+            candidate_attempt = attempt if candidate is None else candidate["attempt"]
+            member_identity = []
+            for row in members:
+                value = dict(row)
+                if value.get("head_sha") is None:
+                    value.pop("head_sha",None)
+                member_identity.append(value)
+            identity = {"item_id":item_id,"attempt":candidate_attempt,"generation":generation,"policy_version":item["policy_version"],
+                        "policy_domains":item["policy_domains"],"members":member_identity}
+            identity_sha = hashlib.sha256(json.dumps(identity,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+            candidate_created = candidate is None
+            if candidate is None:
+                self.db.execute("INSERT INTO release_schedule_candidates VALUES(?,?,?,?,?,?)",(item_id,attempt,generation,item["policy_version"],identity_sha,self.clock()))
+            elif (candidate["generation"],candidate["policy_version"],candidate["identity_sha256"]) != (generation,item["policy_version"],identity_sha):
+                raise ValueError("candidate receipt identity conflicts with durable candidate; manual review required")
+            receipt_body = {**identity,"identity_sha256":identity_sha,"cause_type":cause_type,"cause_id":cause_id}
+            receipt_sha = hashlib.sha256(json.dumps(receipt_body,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+            old = self.db.execute("SELECT receipt_sha256,result FROM release_schedule_cause_receipts WHERE item_id=? AND attempt=? AND cause_type=? AND cause_id=?",(item_id,candidate_attempt,cause_type,cause_id)).fetchone()
+            if old:
+                if old["receipt_sha256"] != receipt_sha:
+                    raise ValueError("schedule cause identity replay conflicts with its durable receipt")
+                self.db.commit()
+                return json.loads(old["result"]) | {"duplicate_cause":True,"candidate_created":False,"candidate_attempt_deduplicated":True,"merge_authorized":False}
+            result = {"item_id":item_id,"attempt":attempt,"generation":generation,"policy_version":item["policy_version"],
+                      "identity_sha256":identity_sha,"cause_type":cause_type,"cause_id":cause_id,
+                      "candidate_created":candidate_created,"candidate_attempt_deduplicated":not candidate_created,
+                      "offline_receipt_only":True,"merge_authorized":False}
+            encoded_result = json.dumps(result,sort_keys=True,separators=(",",":"))
+            self.db.execute("INSERT INTO release_schedule_cause_receipts VALUES(?,?,?,?,?,?,?,?,?,?)",
+                            (item_id,candidate_attempt,cause_type,cause_id,generation,item["policy_version"],identity_sha,receipt_sha,encoded_result,self.clock()))
+            self.db.commit()
+            return result
+        except BaseException:
+            self.db.rollback(); raise
+
+    def record_verification_snapshot(self, item_id, owner, generation, *, token, snapshot, artifact_sha256):
+        """Record an immutable, offline verification snapshot without a merge intent.
+
+        The supplied checkpoint and ancestry statements are durable caller evidence,
+        not provider-authenticated facts. This path never changes release state.
+        """
+        sha_re = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
+        digest_re = re.compile(r"[0-9a-f]{64}\Z")
+        if not self.enabled:
+            raise ValueError("release shadow mode is disabled; verification snapshots require explicit shadow enablement")
+        if type(item_id) is not str or not item_id or type(owner) is not str or not owner or type(generation) is not int or generation < 1:
+            raise ValueError("exact item, owner, and generation are required")
+        if type(artifact_sha256) is not str or not digest_re.fullmatch(artifact_sha256):
+            raise ValueError("uploaded artifact requires its exact lowercase SHA-256 digest")
+        if type(snapshot) is not dict or set(snapshot) != {"type", "verification_sha", "original_members", "checkpoint", "ancestry"}:
+            raise ValueError("verification snapshot requires the exact typed snapshot fields")
+        if snapshot.get("type") != "frozen_verification_snapshot" or type(snapshot.get("verification_sha")) is not str or not sha_re.fullmatch(snapshot["verification_sha"]):
+            raise ValueError("verification snapshot requires a frozen_verification_snapshot type and exact verification SHA")
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            self._assert_not_stopped()
+            item = self.db.execute("SELECT * FROM release_items WHERE id=?", (item_id,)).fetchone()
+            if item is None or item["state"] != "intent" or item["generation"] != generation or item["owner"] != owner:
+                raise ValueError("verification snapshot requires the exact active item attempt and owner generation")
+            payload = json.loads(item["payload"])
+            if not self._authorized_owner(owner, generation, payload["project_id"], token):
+                raise ValueError("verification snapshot requires the authenticated active owner generation")
+            self._assert_live_owner(item, owner, generation)
+            self._assert_policy_and_hold(item)
+            members = self.db.execute("SELECT ordinal,member_type,identity,head_sha FROM release_identity_members WHERE item_id=? ORDER BY ordinal", (item_id,)).fetchall()
+            if not members or [row["ordinal"] for row in members] != list(range(len(members))):
+                raise ValueError("original release provenance is incomplete; manual review required")
+            expected_members = []
+            for member in members:
+                if member["member_type"] == "pull_request":
+                    source_sha = member["head_sha"]
+                    if source_sha is None:
+                        raise ValueError("original PR head is unknown; verification provenance cannot be inferred")
+                else:
+                    source_sha = member["identity"]
+                expected_members.append({"type": member["member_type"], "identity": member["identity"], "source_sha": source_sha})
+            originals = snapshot.get("original_members")
+            if type(originals) is not list or originals != expected_members:
+                raise ValueError("snapshot must preserve the exact ordered original PR/commit provenance")
+            checkpoint = snapshot.get("checkpoint")
+            ancestry = snapshot.get("ancestry")
+            if type(checkpoint) is not dict or set(checkpoint) != {"status", "checkpoint_sha", "evidence_id", "included_members"}:
+                raise ValueError("accepted checkpoint evidence is incomplete or ambiguous")
+            checkpoint_sha = checkpoint.get("checkpoint_sha")
+            if (checkpoint.get("status") != "accepted" or type(checkpoint_sha) is not str or not sha_re.fullmatch(checkpoint_sha)
+                    or type(checkpoint.get("evidence_id")) is not str or not checkpoint["evidence_id"].strip()
+                    or checkpoint.get("included_members") != expected_members):
+                raise ValueError("checkpoint must be explicitly accepted and cover every original identity in order")
+            if type(ancestry) is not dict or set(ancestry) != {"status", "evidence_id", "ancestor_sha", "descendant_sha", "relation"}:
+                raise ValueError("verified snapshot ancestry evidence is incomplete or ambiguous")
+            if (ancestry.get("status") != "verified" or type(ancestry.get("evidence_id")) is not str or not ancestry["evidence_id"].strip()
+                    or ancestry.get("ancestor_sha") != checkpoint_sha or ancestry.get("descendant_sha") != snapshot["verification_sha"]
+                    or ancestry.get("relation") != "ancestor"):
+                raise ValueError("ancestry evidence must verify accepted checkpoint ancestry to the frozen snapshot")
+            provenance_sha = hashlib.sha256(json.dumps(expected_members, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            checkpoint_json = json.dumps(checkpoint, sort_keys=True, separators=(",", ":"))
+            ancestry_json = json.dumps(ancestry, sort_keys=True, separators=(",", ":"))
+            evidence_body = {"item_id": item_id, "attempt": item["attempt"], "owner": owner, "generation": generation,
+                "verification_sha": snapshot["verification_sha"], "provenance_sha256": provenance_sha,
+                "artifact_sha256": artifact_sha256, "checkpoint": checkpoint, "ancestry": ancestry}
+            evidence_sha = hashlib.sha256(json.dumps(evidence_body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            old = self.db.execute("SELECT snapshot_id,evidence_sha256 FROM release_verification_snapshots WHERE item_id=? AND attempt=? AND verification_sha=?",
+                                  (item_id, item["attempt"], snapshot["verification_sha"])).fetchone()
+            if old:
+                if old["evidence_sha256"] != evidence_sha:
+                    raise ValueError("verification snapshot replay conflicts with durable evidence; manual review required")
+                self.db.commit()
+                return {"snapshot_id": old["snapshot_id"], "duplicate": True, "verification_only": True,
+                        "provider_authority": False, "merge_authorized": False, "deploy_authorized": False}
+            snapshot_id = str(uuid.uuid4())
+            self.db.execute("INSERT INTO release_verification_snapshots VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (snapshot_id, item_id, item["attempt"], owner, generation, snapshot["verification_sha"], provenance_sha,
+                 artifact_sha256, checkpoint_sha, checkpoint_json, ancestry_json, evidence_sha, self.clock()))
+            self.db.commit()
+            return {"snapshot_id": snapshot_id, "duplicate": False, "verification_only": True,
+                    "provider_authority": False, "merge_authorized": False, "deploy_authorized": False}
+        except BaseException:
+            self.db.rollback(); raise
 
     def _finalize_observation_tick(self, schedule_id, index):
         """Idempotently commit receipt and progress while holding a write transaction."""
@@ -1348,9 +2026,12 @@ class ReleaseCoordinator:
             rulesets_state=rulesets.get("state")
             sanitized["enforcement"]={"state":enforcement_state if type(enforcement_state) is str and enforcement_state in {"observed_inventory","incomplete_unknown"} else "unknown",
                 "branch_protection_state":branch_state if type(branch_state) is str and branch_state in {"observed","unknown"} else "unknown",
+                "branch_protection_reason":self._capture_observation_reason(branch.get("reason")),
                 "effective_branch_rules_state":effective.get("state") if effective.get("state") in {"observed","unknown"} else "unknown",
+                "effective_branch_rules_reason":self._capture_observation_reason(effective.get("reason")),
                 "effective_branch_rule_count":min(len(effective.get("items", [])) if type(effective.get("items")) is list else 0,self.CAPTURE_CAPACITY),
                 "rulesets_state":rulesets_state if type(rulesets_state) is str and rulesets_state in {"observed","unknown"} else "unknown",
+                "rulesets_reason":self._capture_observation_reason(rulesets.get("reason")),
                 "ruleset_count":min(len(items),self.CAPTURE_CAPACITY),
                 "applicable_ruleset_count":sum(type(row) is dict and row.get("applicability")=="applies" for row in items),
                 "non_applicable_ruleset_count":sum(type(row) is dict and row.get("applicability")=="does_not_apply" for row in items),
@@ -1394,6 +2075,11 @@ class ReleaseCoordinator:
                 "classification":classification,
                 "pagination_complete":pagination,"advisory_only":True,"summary":sanitized,
                 "authoritative_acceptance":False,"provider_write_authorized":False,"locks_may_be_released":False}
+
+    @classmethod
+    def _capture_observation_reason(cls, value):
+        """Keep only bounded adapter classification codes in public captures."""
+        return value if type(value) is str and value in cls.CAPTURE_CLASSIFICATIONS else "unknown"
 
     def recover(self, item_id, *, actor, reason, quiescent=False, outcome=None, evidence_id=None):
         if not isinstance(actor,str) or not actor.strip() or not isinstance(reason,str) or not reason.strip() or not quiescent or outcome not in {"accepted","failed"} or not evidence_id:
@@ -1627,24 +2313,54 @@ class ReleaseCoordinator:
         if self.db.execute("SELECT 1 FROM release_external_intents WHERE item_id=? AND attempt=? AND operation LIKE 'synthetic_%' LIMIT 1",(item_id,item["attempt"])).fetchone():
             raise ValueError("provider-shaped and synthetic paths cannot be mixed")
         payload = json.loads(item["payload"])
+        members = self.db.execute("SELECT ordinal,member_type,identity,head_sha FROM release_identity_members WHERE item_id=? ORDER BY ordinal",(item_id,)).fetchall()
+        pr_members = [r for r in members if r["member_type"] == "pull_request"]
+        if not pr_members:
+            raise ValueError("commit-only offline admission has no PR merge-readiness path")
         if isinstance(required_checks, (str, bytes)):
             raise ValueError("required checks must be a sequence of names")
         policy = json.loads(item["policy_requirements"])
-        if type(snapshot) is not dict or snapshot.get("pr_identity") != payload["pr_identity"]:
+        if type(snapshot) is dict and snapshot.get("type") == "frozen_verification_snapshot":
+            raise ValueError("verification-only snapshot cannot enter the PR merge-readiness path")
+        if type(snapshot) is not dict or snapshot.get("pr_identity") != payload.get("pr_identity"):
             raise ValueError("provider snapshot must bind the exact admitted PR identity")
         if required_checks is not None and tuple(sorted(required_checks)) != tuple(policy["required_checks"]):
             raise ValueError("readiness requirements are fixed by the captured project policy")
         if required_approvals is not None and required_approvals != policy["required_approvals"]:
             raise ValueError("readiness requirements are fixed by the captured project policy")
         required_checks, required_approvals = tuple(policy["required_checks"]), policy["required_approvals"]
+        readiness_records = []
+        if len(pr_members) == 1:
+            member_head = pr_members[0]["head_sha"]
+            if member_head is not None and member_head != payload["head_sha"]:
+                raise ValueError("admitted PR member head conflicts with the candidate head")
+            readiness_inputs = [(pr_members[0]["identity"], member_head or payload["head_sha"], snapshot)]
+        else:
+            supplied = snapshot.get("member_snapshots")
+            if type(supplied) is not list or len(supplied) != len(pr_members):
+                raise ValueError("multi-PR batch requires one readiness snapshot per exact PR member")
+            readiness_inputs = []
+            for member, supplied_member in zip(pr_members, supplied):
+                if (type(supplied_member) is not dict or supplied_member.get("pr_identity") != member["identity"] or
+                    type(supplied_member.get("snapshot")) is not dict):
+                    raise ValueError("multi-PR readiness snapshots must preserve ordered exact PR identities")
+                readiness_inputs.append((member["identity"],member["head_sha"],supplied_member["snapshot"]))
+        for pr_identity, head_sha, member_snapshot in readiness_inputs:
+            if member_snapshot.get("pr_identity") != pr_identity:
+                raise ValueError("readiness snapshot does not bind its exact PR member")
+            expectation_member = ReleaseExpectation(head_sha or payload["head_sha"], payload["target_sha"], item["policy_version"], candidate_sha,
+                                                    required_checks, required_approvals, tuple(policy["required_acceptance"]))
+            readiness = FixtureGitHubAdapter.readiness(member_snapshot, expectation_member)
+            if not readiness["ready"]:
+                raise ValueError("merge readiness is not established for " + pr_identity + ": " + readiness["reason"])
+            readiness_records.append({"pr_identity":pr_identity,"head_sha":expectation_member.head_sha,
+                                      "snapshot_sha256":hashlib.sha256(json.dumps(member_snapshot,sort_keys=True,separators=(",",":")).encode()).hexdigest()})
         expectation = ReleaseExpectation(payload["head_sha"], payload["target_sha"], item["policy_version"], candidate_sha,
                                          required_checks, required_approvals, tuple(policy["required_acceptance"]))
-        readiness = FixtureGitHubAdapter.readiness(snapshot, expectation)
-        if not readiness["ready"]:
-            raise ValueError("merge readiness is not established: " + readiness["reason"])
-        request = FixtureGitHubAdapter.merge_request(snapshot, expectation)
+        request = FixtureGitHubAdapter.merge_request(snapshot if len(pr_members)==1 else readiness_inputs[0][2], expectation)
         readiness_request = {"stage":"readiness", "head_sha":payload["head_sha"], "base_sha":payload["target_sha"],
                              "policy_version":item["policy_version"], "snapshot_sha256":request["snapshot_sha256"],
+                             "member_readiness":readiness_records,
                              "required_checks":list(required_checks), "required_approvals":required_approvals}
         readiness_id = self._create_external_intent(item_id,owner,generation,"fixture_github_readiness",readiness_request,token=token,fixture_stage=True)
         self._record_evidence(item_id,kind="required-check-and-review-readiness",issuer="fixture-github-contract",

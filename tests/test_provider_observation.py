@@ -399,6 +399,50 @@ class GitHubObservationAdversarialTests(unittest.TestCase):
         self.assertEqual("malformed_pagination", self.observe(full_page_without_next)["classification"])
         self.assertEqual("limit_exceeded", self.observe(max_pages=1)["classification"])
 
+    def test_denied_missing_and_explicitly_unsupported_reads_remain_distinct(self):
+        for status, expected in ((403, "access_denied"), (404, "missing_data"), (410, "unsupported_endpoint")):
+            result = self.observe(lambda rows, status=status: rows.__setitem__(
+                "/repos/acme/widget/pulls/17", Response({}, status)))
+            self.assertEqual(expected, result["classification"])
+            self.assertFalse(result["authoritative_acceptance"])
+            self.assertFalse(result["provider_write_authorized"])
+            self.assertFalse(result["locks_may_be_released"])
+
+    def test_malformed_repository_scope_is_rejected_before_any_get(self):
+        expected = dict(self.expected, repository="acme/../other")
+        calls = []
+        result = GitHubReadOnlyObservationAdapter(
+            lambda path, timeout_seconds: calls.append(path) or Response({}),
+            clock=lambda: 0).observe(expected)
+        self.assertEqual("malformed_identity", result["classification"])
+        self.assertEqual([], calls)
+
+    def test_capture_preserves_only_sanitized_denied_and_unsupported_reason_codes(self):
+        def unavailable_controls(rows):
+            rows["/repos/acme/widget/branches/main/protection"] = Response({}, 403)
+            rows["/repos/acme/widget/rules/branches/main?per_page=100&page=1"] = Response({}, 410)
+            rows["/repos/acme/widget/rulesets/12?includes_parents=true"] = Response({}, 403)
+        result = self.observe(unavailable_controls)
+        self.assertEqual("incomplete_unknown", result["enforcement"]["state"])
+        self.assertEqual("access_denied", result["enforcement"]["branch_protection"]["reason"])
+        self.assertEqual("unsupported_endpoint", result["enforcement"]["effective_branch_rules"]["reason"])
+        with tempfile.TemporaryDirectory() as directory:
+            db = sqlite3.connect(os.path.join(directory, "capture.sqlite3"), isolation_level=None)
+            coordinator = ReleaseCoordinator(db, enabled=True)
+            capture = coordinator.record_observation_capture(
+                result, source="synthetic-contract", observer="fixture-observer",
+                captured_at="2026-12-06T00:00:00Z", authentication="fixture",
+                input_sha256=result["snapshot_sha256"])
+            summary = capture["summary"]["enforcement"]
+            self.assertEqual("access_denied", summary["branch_protection_reason"])
+            self.assertEqual("unsupported_endpoint", summary["effective_branch_rules_reason"])
+            self.assertEqual("access_denied", summary["rulesets_reason"])
+            self.assertNotIn("settings", json.dumps(summary))
+            self.assertFalse(capture["authoritative_acceptance"])
+            self.assertFalse(capture["provider_write_authorized"])
+            self.assertFalse(capture["locks_may_be_released"])
+            db.close()
+
     def test_deadline_is_shared_across_reads(self):
         now = [0.0]
         def clock(): return now[0]
