@@ -18,6 +18,16 @@ Legacy backfill is staged: export the full `legacy_unmapped` list, have a truste
 
 ### Epic 26 action-level claim protocol
 
+An additive stateless scheduled-shift candidate is documented in
+[`STATELESS_SHIFTS.md`](STATELESS_SHIFTS.md). It uses explicit role/project/work
+identities and its own per-invocation fence, without a heartbeat prerequisite.
+Its checkpoint and action-claim records are coordination only and are not
+connected to task dispatch. The legacy commands below continue to require the
+registered supervisor generation and #19 execution lease until a separately
+reviewed cutover; do not mix credentials or execution handles between these
+contracts. #18 wake/coalescing is discontinued and is not part of this shift
+contract.
+
 First confirm that the installed, accepted release supports these commands via
 `lido-memory --help`. Until rollout, retain existing exclusive ownership,
 worker and release fences; do not assume cross-owner grants or attempt an

@@ -52,7 +52,7 @@ The Codex adapter explicitly connects child stdin to `DEVNULL`, preventing inher
 
 ## Remaining acceptance
 
-- Independent review of source, adversarial tests, generic documentation, and frozen inventory.
+- Independent operational and release review of the source-QA-passed candidate, generic documentation, and frozen inventory.
 - Successful normal package CI, including disposable package installation.
 - Independent supervisor review and explicit approval before any real non-production Codex pilot.
 
@@ -81,3 +81,41 @@ The P2 alert-resolution review is covered by fabricated-input rejection, stale p
 The P1 SQLite contention review is addressed across heartbeat, execution lease acquire/renew/release, task linkage, result review, process observation, alert transitions, and durable supervisor memory. Production paths sample the injected/system clock only after `BEGIN IMMEDIATE`; leased writes recheck authorization and the exact fence before commit, and heartbeat verifies its newly written freshness window. Adversarial tests hold a real second-connection writer lock past lease expiry and verify rejection, then separately expire leases at pre-commit rechecks and verify rollback. The full synthetic suite passed 357 tests after this fix; compile, diff, and refreshed allowlisted inventory checks pass. The package-install limitation above remains: wheel installation requires the normal CI build job.
 
 The P2 deadline review is addressed end to end for `review-result` and the operations scan. The monotonic budget now caps the lease to its remaining time and is enforced after heartbeat/lease/operation writer-lock acquisition and immediately before durable commits. Late lease acquisition, review, process observation, or alert transition rolls back; CLI timeout output is blocked with `deadline_exceeded=true`. Deterministic tests cover real SQLite lock waits, acquisition rollback, pre-commit expiry, and the CLI report. The full synthetic suite passed 361 tests; compilation, diff checks, and refreshed allowlisted inventory verification pass. The prior offline package-install limitation remains; normal CI wheel build/install is still required.
+
+## Epic 26 stateless shift candidate
+
+The additive candidate adds authenticated stateless identities scoped to one project, exact work keys, and independent supervisor/QA/release roles; bounded invocation budgets and increasing execution fences; shared factual compare-and-swap checkpoints; and unique stable action claims that fail closed on conflict or expiry. Startup creates only new tables. No heartbeat or legacy generation is required for these coordination operations, while Engine approvals, emergency stop, project policy, task/attempt ownership, dispatch fences, and ambiguity handling remain unchanged. The CLI makes trusted-local enrollment/revocation explicit and prints a random token only at enrollment. No scheduler, dispatch, #18 wake/coalescing, provider integration, or automatic cutover is included. Four disposable synthetic tests cover handoff, stale/revoked rejection, claim dedupe, role separation, budgets, emergency stop, and additive migration/failed-transaction rollback evidence. Independent review, operational enrollment review, concurrency/recovery acceptance, inventory cutover, and explicit release approval remain open.
+
+## Epic 26 assembled candidate closeout
+
+The integrated synthetic acceptance module confirms that the canonical reader
+returns the exact legacy payload, revision, digest, writer, and generation
+before cutover. It verifies that legacy claims block the matching stateless
+stable action and that stateless claims block exact role-prefixed and older
+unprefixed legacy keys. The original ordinary failing assertion now passes;
+focused synthetic regressions cover an existing trigger on reopen, competing
+SQLite writers, and expired or ambiguous claims. Independent source QA at
+b8f7e0b passed 453/453 synthetic tests with 99 public inventory hashes; this
+does not constitute operational/hosted action-pilot approval. The explicit trusted-local
+27-key cutover copies exact source bytes, revisions, and hashes into active
+stateless checkpoints, retains the legacy source row, blocks further legacy
+writes, rejects a wrong expected
+revision, and continues revision 7 at 8. The preservation copy alone still
+does not switch writers. No expected failure marker remains in that module;
+the formerly unmet duplicate fence now passes its ordinary assertion.
+
+The consolidated read-only dashboard consumer contract is
+[SHIFT_CONTRACT.md](SHIFT_CONTRACT.md). It distinguishes implemented producer
+fields from dashboard-only projections.
+
+The assembled `ShiftWorkflow.observational` path requires a trusted immutable
+artifact reader and disables release activation. Generic role-gate tests with
+injected synthetic source and outcome verifiers exercise only local fences;
+they do not attest a real provider outcome. A real cutover, pilot, schedule,
+provider observation, dispatch, and release activation each remain separate
+operator and evidence gates. The independently source-QA-verified candidate
+is at local snapshot b8f7e0b; normal package CI and operational/hosted
+acceptance remain separate gates. The final local suite, package
+and inventory evidence is recorded in the terminal acceptance report; no
+private database, credential, log, provider capture, or operational history
+belongs in the public inventory.
