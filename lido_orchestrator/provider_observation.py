@@ -366,6 +366,10 @@ class GitHubReadOnlyObservationAdapter:
             raise ObservationFailure("access_denied", "GitHub read access was denied")
         if status == 404:
             raise ObservationFailure("missing_data", "GitHub resource was not found")
+        if status in {405, 410, 501}:
+            # Preserve an explicit endpoint capability signal separately from
+            # a concealed/missing resource (404) or a permission failure.
+            raise ObservationFailure("unsupported_endpoint", "GitHub read endpoint is unsupported")
         if type(status) is not int or not 200 <= status < 300:
             raise ObservationFailure("provider_failure", "GitHub read returned an unsuccessful status")
         try:
