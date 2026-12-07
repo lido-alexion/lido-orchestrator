@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .engine import Engine
-from . import execution_lease, supervisor_memory, supervisor_pool
+from . import execution_lease, supervisor_memory, supervisor_pool, stateless_shift
 
 MAX_LEASE_JSON_BYTES = 2_048
 MAX_SUMMARY_FILE_BYTES = supervisor_memory.MAX_SUMMARY_CHARS * 4
@@ -182,6 +182,54 @@ def _parser() -> argparse.ArgumentParser:
         command.add_argument("--action-key", required=True)
         if name == "action-release":
             command.add_argument("--result-file", required=True)
+
+    enroll = commands.add_parser("stateless-provision", help="trusted-local provisioning of one stateless shift identity")
+    enroll.add_argument("--identity", required=True)
+    enroll.add_argument("--project", required=True)
+    enroll.add_argument("--role", required=True, choices=sorted(stateless_shift.IDENTITY_ROLES))
+    enroll.add_argument("--work-keys", required=True, help="JSON array of exact work keys")
+    enroll.add_argument("--actor", required=True, help="trusted-local audit label")
+    enroll.add_argument("--max-budget-seconds", type=int, default=900)
+    enroll.add_argument("--trusted-local", action="store_true", required=True)
+
+    revoke = commands.add_parser("stateless-revoke", help="trusted-local revocation of one stateless identity")
+    revoke.add_argument("--identity", required=True)
+    revoke.add_argument("--actor", required=True)
+    revoke.add_argument("--trusted-local", action="store_true", required=True)
+
+    for name in ("stateless-role-grant", "stateless-role-revoke"):
+        grant = commands.add_parser(name, help="trusted-local exact role authorization for a neutral identity")
+        grant.add_argument("--identity", required=True)
+        grant.add_argument("--work-key", required=True)
+        grant.add_argument("--role", required=True, choices=sorted(stateless_shift.ROLES))
+        grant.add_argument("--actor", required=True)
+        grant.add_argument("--trusted-local", action="store_true", required=True)
+
+    shift_begin = commands.add_parser("shift-begin", help="authenticate and fence one stateless scheduled invocation")
+    shift_begin.add_argument("--identity", required=True)
+    shift_begin.add_argument("--lease-seconds", type=int, default=300)
+    shift_begin.add_argument("--budget-seconds", type=int, default=300)
+    shift_begin.add_argument("--work-key", help="required for a neutral invocation")
+    shift_begin.add_argument("--role", choices=sorted(stateless_shift.ROLES),
+                             help="exact granted role for a neutral invocation")
+
+    for name, help_text in (("shift-read", "read a factual shared work-key checkpoint"),
+                            ("shift-checkpoint", "compare-and-swap a factual shared work-key checkpoint"),
+                            ("shift-action-claim", "atomically claim one role-scoped stable action key"),
+                            ("shift-action-release", "record one factual result and release its exact action claim")):
+        command = commands.add_parser(name, help=help_text)
+        command.add_argument("--identity", required=True)
+        command.add_argument("--invocation-file", required=True)
+        command.add_argument("--work-key", required=True)
+        if name == "shift-checkpoint":
+            command.add_argument("--expected-revision", required=True)
+            command.add_argument("--checkpoint-file", required=True)
+            command.add_argument("--summary-file", required=True)
+        elif name == "shift-action-claim":
+            command.add_argument("--action-key", required=True)
+        elif name == "shift-action-release":
+            command.add_argument("--action-key", required=True)
+            command.add_argument("--result-file", required=True)
     return parser
 
 
@@ -197,7 +245,75 @@ def _revision(value: str) -> int | None:
     return revision
 
 
+def _shift_invocation(path_text: str) -> stateless_shift.Invocation:
+    value = _read_json(path_text, MAX_LEASE_JSON_BYTES, "stateless invocation")
+    fields = {"identity_id", "role", "project_id", "execution_id", "fencing_token", "lease_until", "budget_until"}
+    if not isinstance(value, dict) or set(value) != fields:
+        raise ValueError("invalid stateless invocation handle")
+    if (any(type(value[k]) is not str or not value[k] for k in ("identity_id", "role", "project_id", "execution_id"))
+            or type(value["fencing_token"]) is not int or value["fencing_token"] < 1
+            or any(type(value[k]) not in (int, float) or not math.isfinite(value[k])
+                   for k in ("lease_until", "budget_until"))):
+        raise ValueError("invalid stateless invocation handle")
+    return stateless_shift.Invocation(**value)
+
+
 def _run(args: argparse.Namespace, token: str) -> dict[str, Any]:
+    if args.operation.startswith("stateless-") or args.operation.startswith("shift-"):
+        engine = Engine(args.db)
+        try:
+            db = engine.db
+            if args.operation == "stateless-provision":
+                try:
+                    work_keys = json.loads(args.work_keys)
+                except json.JSONDecodeError as exc:
+                    raise ValueError("invalid work-key JSON") from exc
+                issued = stateless_shift.provision(db, args.identity, args.project, args.role,
+                    work_keys, actor=args.actor, max_budget_seconds=args.max_budget_seconds,
+                    clock=engine.clock)
+                return {"operation": args.operation, "identity": args.identity, "role": args.role,
+                        "project_id": args.project, "token_once": issued}
+            if args.operation == "stateless-revoke":
+                return {"operation": args.operation, "identity": args.identity,
+                        "revoked": stateless_shift.revoke(db, args.identity, actor=args.actor, clock=engine.clock)}
+            if args.operation in ("stateless-role-grant", "stateless-role-revoke"):
+                enabled = args.operation == "stateless-role-grant"
+                stateless_shift.set_neutral_role(db, args.identity, args.work_key, args.role,
+                                                 actor=args.actor, enabled=enabled, clock=engine.clock)
+                return {"operation": args.operation, "identity": args.identity,
+                        "work_key": args.work_key, "role": args.role, "enabled": enabled}
+            if args.operation == "shift-begin":
+                run = stateless_shift.begin(db, args.identity, token, lease_seconds=args.lease_seconds,
+                    budget_seconds=args.budget_seconds, work_key=args.work_key,
+                    role=args.role, clock=engine.clock)
+                return {"operation": args.operation, "invocation": run.__dict__}
+            invocation = _shift_invocation(args.invocation_file)
+            if invocation.identity_id != args.identity:
+                raise ValueError("stateless invocation identity mismatch")
+            if args.operation == "shift-read":
+                result = stateless_shift.read_checkpoint(db, args.identity, token, invocation,
+                    args.work_key, clock=engine.clock)
+                return {"operation": args.operation, "checkpoint": result}
+            if args.operation == "shift-checkpoint":
+                value = _read_json(args.checkpoint_file, stateless_shift.MAX_CHECKPOINT_BYTES, "shift checkpoint")
+                summary = _read_file(args.summary_file, stateless_shift.MAX_SUMMARY_CHARS * 4,
+                                     "shift summary").decode("utf-8")
+                result = stateless_shift.checkpoint(db, args.identity, token, invocation, args.work_key,
+                    _revision(args.expected_revision), value, summary, clock=engine.clock)
+                return {"operation": args.operation, **result}
+            if args.operation == "shift-action-claim":
+                result = stateless_shift.claim_action(db, args.identity, token, invocation,
+                    args.work_key, args.action_key, clock=engine.clock)
+                return {"operation": args.operation, **result}
+            if args.operation == "shift-action-release":
+                result_value = _read_json(args.result_file, stateless_shift.MAX_ACTION_RESULT_BYTES,
+                                          "shift action result")
+                result = stateless_shift.release_action(db, args.identity, token, invocation,
+                    args.work_key, args.action_key, result_value, clock=engine.clock)
+                return {"operation": args.operation, **result}
+        finally:
+            engine.close()
+
     if not isinstance(args.supervisor, str) or not args.supervisor or len(args.supervisor) > 200:
         raise ValueError("invalid supervisor identity")
     if type(args.generation) is not int or args.generation < 1:
@@ -316,7 +432,8 @@ def _run(args: argparse.Namespace, token: str) -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
-        token = _read_token()
+        token = "" if args.operation in ("stateless-provision", "stateless-revoke",
+                                          "stateless-role-grant", "stateless-role-revoke") else _read_token()
         result = _run(args, token)
         _write_result(result)
         return 0

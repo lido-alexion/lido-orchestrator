@@ -9,3 +9,4 @@ dist/
 *.egg-info/
 /public-release-snapshot/
 /public-release-snapshot-next/
+/.test-logs/

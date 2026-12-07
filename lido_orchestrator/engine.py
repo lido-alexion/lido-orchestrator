@@ -13,7 +13,7 @@ import re
 from urllib.parse import unquote, urlsplit
 from pathlib import Path
 from typing import Any, Protocol
-from . import execution_lease, process_observation, resource_cleanup, supervisor_memory, supervisor_operations, supervisor_pool
+from . import execution_lease, process_observation, resource_cleanup, supervisor_memory, supervisor_operations, supervisor_pool, stateless_shift
 
 
 class WorkerAdapter(Protocol):
@@ -80,6 +80,9 @@ class Engine:
         supervisor_memory.initialize(self.db)
         supervisor_operations.initialize(self.db)
         supervisor_pool.initialize(self.db)
+        # Stateless scheduled-shift identities are additive and do not
+        # participate in legacy supervisor heartbeat or generation state.
+        stateless_shift.initialize(self.db)
 
     def close(self): self.db.close()
 
