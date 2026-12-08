@@ -1,6 +1,8 @@
 """Synthetic two-supervisor shared-pool continuation through fresh CLI processes."""
 import hashlib
 import json
+import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -401,6 +403,7 @@ class SupervisorPoolTests(unittest.TestCase):
         listing = self.invoke("delegate-next", "action-list", resumed,
                               "--work-key", self.work_key)
         self.assertEqual("needs_review", listing["items"][0]["state"])
+        self.assertEqual("needs_review", listing["items"][0]["original"]["state"])
         self.invoke("delegate-next", "end", resumed)
 
         retry = self.begin("owner", "action-expired-owner")
@@ -409,6 +412,352 @@ class SupervisorPoolTests(unittest.TestCase):
         self.assertFalse(cannot_replay["claimed"])
         self.assertEqual("needs_review", cannot_replay["state"])
         self.invoke("owner", "end", retry)
+
+    def _reconciliation_fixture(self, stem):
+        action_key = self.work_key + "::action:" + stem
+        lease_path = self.begin("owner", stem)
+        self.invoke("owner", "action-claim", lease_path, "--work-key", self.work_key,
+                    "--action-key", action_key)
+        lease = execution_lease.ExecutionLease(**json.loads(lease_path.read_text()))
+        engine = Engine(self.db)
+        return engine, lease_path, lease, action_key
+
+    def test_expired_action_reconciliation_is_exact_scoped_idempotent_and_no_replay(self):
+        engine, lease_path, lease, key = self._reconciliation_fixture("reviewed-expiry")
+        db = engine.db
+        evidence = b"synthetic immutable terminal attempt receipt"
+        digest = hashlib.sha256(evidence).hexdigest()
+        db.execute("CREATE TABLE fixture_terminal_receipts(action_key TEXT PRIMARY KEY, "
+                   "execution_fence TEXT NOT NULL, outcome TEXT NOT NULL, evidence BLOB NOT NULL)")
+        def verify(original):
+            receipt = db.execute("SELECT outcome,evidence FROM fixture_terminal_receipts "
+                                 "WHERE action_key=? AND execution_fence=?",
+                                 (original["action_key"], original["execution_fence"])).fetchone()
+            return (receipt["outcome"], receipt["evidence"]) if receipt else ("unknown", b"")
+        try:
+            original = {name: db.execute(
+                "SELECT * FROM supervisor_pool_action_claims WHERE action_key=?", (key,)
+            ).fetchone()[name] for name in supervisor_pool.ACTION_ORIGINAL_FIELDS}
+            db.execute("INSERT INTO fixture_terminal_receipts VALUES(?,?,?,?)",
+                       (key, original["execution_fence"], "completed", evidence))
+            call = lambda expected=original, outcome="completed", sha=digest, verifier=verify: (
+                supervisor_pool.reconcile_expired_action(db, "owner", 1, self.tokens["owner"],
+                    self.work_key, key, lease=lease, expected=expected, outcome=outcome,
+                    evidence_sha256=sha, verify_terminal=verifier))
+            with self.assertRaisesRegex(ValueError, "live"):
+                call()
+            db.execute("UPDATE supervisor_pool_action_claims SET expires=? WHERE action_key=?",
+                       (time.time() - 1, key))
+            original["expires"] = db.execute("SELECT expires FROM supervisor_pool_action_claims WHERE action_key=?",
+                                              (key,)).fetchone()[0]
+            with self.assertRaisesRegex(ValueError, "changed"):
+                call({**original, "execution_fence": "wrong:1"})
+            stale_lease = execution_lease.ExecutionLease(
+                lease.supervisor_id, lease.generation, lease.execution_id,
+                lease.fencing_token + 1, lease.lease_until)
+            with self.assertRaises(execution_lease.ExecutionLeaseLost):
+                supervisor_pool.reconcile_expired_action(db, "owner", 1, self.tokens["owner"],
+                    self.work_key, key, lease=stale_lease, expected=original,
+                    outcome="completed", evidence_sha256=digest, verify_terminal=verify)
+            with self.assertRaisesRegex(ValueError, "digest"):
+                call(sha="0" * 64)
+            with self.assertRaisesRegex(ValueError, "outcome"):
+                call(verifier=lambda _: ("failed", evidence))
+            db.execute("UPDATE control SET value='1' WHERE key='emergency_stop'")
+            with self.assertRaisesRegex(ValueError, "emergency stop"):
+                call()
+            db.execute("UPDATE control SET value='0' WHERE key='emergency_stop'")
+            outsider = self.begin("ungranted", "reconciliation-outsider")
+            outsider_lease = execution_lease.ExecutionLease(**json.loads(outsider.read_text()))
+            with self.assertRaisesRegex(ValueError, "explicitly delegated"):
+                supervisor_pool.reconcile_expired_action(db, "ungranted", 1,
+                    self.tokens["ungranted"], self.work_key, key, lease=outsider_lease,
+                    expected=original, outcome="completed", evidence_sha256=digest,
+                    verify_terminal=verify)
+            self.invoke("ungranted", "end", outsider)
+            before = db.execute("SELECT COUNT(*) FROM audit").fetchone()[0]
+            resolved = call()
+            self.assertTrue(resolved["reconciled"])
+            self.assertFalse(call()["reconciled"])
+            with self.assertRaisesRegex(ValueError, "conflicting"):
+                call(outcome="failed")
+            row = db.execute("SELECT * FROM supervisor_pool_action_claims WHERE action_key=?", (key,)).fetchone()
+            self.assertEqual("released", row["state"])
+            self.assertEqual({name: row[name] for name in supervisor_pool.ACTION_ORIGINAL_FIELDS
+                              if name != "state"},
+                             {name: original[name] for name in supervisor_pool.ACTION_ORIGINAL_FIELDS
+                              if name != "state"})
+            self.assertEqual(before + 1, db.execute("SELECT COUNT(*) FROM audit").fetchone()[0])
+            self.assertEqual(1, db.execute("SELECT COUNT(*) FROM audit WHERE action=? AND entity_id=?",
+                ("supervisor_pool_action_reconciled", key)).fetchone()[0])
+            self.assertEqual(0, db.execute("SELECT COUNT(*) FROM supervisor_pool_action_claims WHERE work_key=? "
+                "AND (state!='released' OR result_json IS NULL OR released IS NULL)",
+                (self.work_key,)).fetchone()[0])
+            replay = self.invoke("owner", "action-claim", lease_path,
+                                 "--work-key", self.work_key, "--action-key", key)
+            self.assertEqual((False, "released"), (replay["claimed"], replay["state"]))
+        finally:
+            engine.close()
+            self.invoke("owner", "end", lease_path)
+
+    def test_reconciliation_audit_failure_and_ambiguity_roll_back(self):
+        engine, lease_path, lease, key = self._reconciliation_fixture("audit-rollback")
+        db = engine.db
+        try:
+            db.execute("UPDATE supervisor_pool_action_claims SET expires=? WHERE action_key=?",
+                       (time.time() - 1, key))
+            row = db.execute("SELECT * FROM supervisor_pool_action_claims WHERE action_key=?", (key,)).fetchone()
+            expected = {name: row[name] for name in supervisor_pool.ACTION_ORIGINAL_FIELDS}
+            evidence = b"synthetic terminal evidence"
+            args = dict(lease=lease, expected=expected, outcome="not_started",
+                        evidence_sha256=hashlib.sha256(evidence).hexdigest(),
+                        verify_terminal=lambda _: ("not_started", evidence))
+            db.execute("""CREATE TRIGGER reject_reconcile BEFORE INSERT ON audit
+                WHEN NEW.action='supervisor_pool_action_reconciled'
+                BEGIN SELECT RAISE(ABORT,'synthetic audit failure'); END""")
+            with self.assertRaisesRegex(Exception, "synthetic audit failure"):
+                supervisor_pool.reconcile_expired_action(db, "owner", 1, self.tokens["owner"],
+                    self.work_key, key, **args)
+            row = db.execute("SELECT state,result_json,released FROM supervisor_pool_action_claims WHERE action_key=?",
+                             (key,)).fetchone()
+            self.assertEqual(("active", None, None), tuple(row))
+            db.execute("DROP TRIGGER reject_reconcile")
+            db.execute("UPDATE supervisor_pool_action_claims SET state='needs_review' WHERE action_key=?", (key,))
+            with self.assertRaisesRegex(ValueError, "changed"):
+                supervisor_pool.reconcile_expired_action(db, "owner", 1, self.tokens["owner"],
+                    self.work_key, key, **args)
+            args["expected"] = {**expected, "state": "needs_review"}
+            with self.assertRaisesRegex(ValueError, "verification"):
+                supervisor_pool.reconcile_expired_action(db, "owner", 1, self.tokens["owner"],
+                    self.work_key, key, **{**args, "verify_terminal": lambda _: ("unknown", evidence)})
+            self.assertEqual("needs_review", db.execute(
+                "SELECT state FROM supervisor_pool_action_claims WHERE action_key=?", (key,)).fetchone()[0])
+        finally:
+            engine.close()
+            self.invoke("owner", "end", lease_path)
+
+    def test_reconciliation_rechecks_owner_scope_after_verifier(self):
+        engine, owner_path, _, key = self._reconciliation_fixture("owner-stales")
+        db = engine.db
+        try:
+            self.invoke("owner", "delegate", owner_path, "--work-key", self.work_key,
+                        "--delegate", "delegate", "--delegate-generation", "1")
+            delegate_path = self.begin("delegate", "stale-owner-delegate")
+            lease = execution_lease.ExecutionLease(**json.loads(delegate_path.read_text()))
+            base = time.time()
+            db.execute("UPDATE supervisors SET heartbeat=? WHERE id='owner'", (base - 9,))
+            db.execute("UPDATE supervisor_pool_action_claims SET expires=? WHERE action_key=?",
+                       (base - 1, key))
+            row = db.execute("SELECT * FROM supervisor_pool_action_claims WHERE action_key=?", (key,)).fetchone()
+            expected = {name: row[name] for name in supervisor_pool.ACTION_ORIGINAL_FIELDS}
+            evidence = b"synthetic independently established terminal record"
+            calls = []
+            def clock():
+                calls.append(1)
+                return base if len(calls) == 1 else base + 2
+            with self.assertRaisesRegex(ValueError, "actively owned or explicitly delegated"):
+                supervisor_pool.reconcile_expired_action(
+                    db, "delegate", 1, self.tokens["delegate"], self.work_key, key,
+                    lease=lease, expected=expected, outcome="completed",
+                    evidence_sha256=hashlib.sha256(evidence).hexdigest(),
+                    verify_terminal=lambda _: ("completed", evidence),
+                    clock=clock, stale_seconds=10)
+            self.assertGreaterEqual(len(calls), 3)
+            self.assertEqual(("active", None, None), tuple(db.execute(
+                "SELECT state,result_json,released FROM supervisor_pool_action_claims WHERE action_key=?",
+                (key,)).fetchone()))
+            self.assertEqual(0, db.execute("SELECT count(*) FROM audit WHERE action=? AND entity_id=?",
+                ("supervisor_pool_action_reconciled", key)).fetchone()[0])
+            self.invoke("delegate", "end", delegate_path)
+        finally:
+            engine.close()
+            self.invoke("owner", "end", owner_path)
+
+    def test_trusted_reader_binds_terminal_record_to_reviewed_digest(self):
+        engine, lease_path, lease, key = self._reconciliation_fixture("reader-fact")
+        db = engine.db
+        try:
+            db.execute("UPDATE supervisor_pool_action_claims SET expires=? WHERE action_key=?",
+                       (time.time() - 1, key))
+            row = db.execute("SELECT * FROM supervisor_pool_action_claims WHERE action_key=?", (key,)).fetchone()
+            original = {name: row[name] for name in supervisor_pool.ACTION_ORIGINAL_FIELDS}
+            db.execute("CREATE TABLE fixture_terminal_fact(action_key TEXT, work_key TEXT, "
+                       "execution_fence TEXT, source TEXT, source_identity TEXT, "
+                       "source_fence TEXT, outcome TEXT, evidence BLOB)")
+            fact = (key, self.work_key, original["execution_fence"], "fixture-attempt",
+                    "fixture-task:attempt:1", "attempt-generation:1", "completed",
+                    b"synthetic immutable attempt outcome")
+            db.execute("INSERT INTO fixture_terminal_fact VALUES(?,?,?,?,?,?,?,?)", fact)
+            def read_terminal(_):
+                found = db.execute("SELECT * FROM fixture_terminal_fact WHERE action_key=? LIMIT 2",
+                                   (key,)).fetchall()
+                if len(found) != 1:
+                    raise ValueError("missing or duplicate matching terminal records")
+                return dict(found[0])
+            envelope = {"original": original, "source": fact[3],
+                        "source_identity": fact[4], "source_fence": fact[5],
+                        "outcome": fact[6], "record_sha256": hashlib.sha256(fact[7]).hexdigest()}
+            reviewed = hashlib.sha256(json.dumps(envelope, sort_keys=True,
+                separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()).hexdigest()
+            def call(digest=reviewed):
+                return supervisor_pool.reconcile_expired_action_from_reader(
+                    db, "owner", 1, self.tokens["owner"], self.work_key, key,
+                    lease=lease, expected=original, outcome="completed",
+                    evidence_sha256=digest, read_terminal=read_terminal,
+                    supported_sources=frozenset({"fixture-attempt"}))
+            with self.assertRaisesRegex(ValueError, "allowlist"):
+                supervisor_pool.reconcile_expired_action_from_reader(
+                    db, "owner", 1, self.tokens["owner"], self.work_key, key,
+                    lease=lease, expected=original, outcome="completed",
+                    evidence_sha256=reviewed, read_terminal=read_terminal,
+                    supported_sources=frozenset())
+            db.execute("UPDATE fixture_terminal_fact SET source='caller-log'")
+            with self.assertRaisesRegex(ValueError, "source fence"):
+                call()
+            db.execute("UPDATE fixture_terminal_fact SET source=?", (fact[3],))
+            db.execute("DELETE FROM fixture_terminal_fact")
+            with self.assertRaisesRegex(ValueError, "missing or duplicate"):
+                call()
+            db.execute("INSERT INTO fixture_terminal_fact VALUES(?,?,?,?,?,?,?,?)", fact)
+            db.execute("INSERT INTO fixture_terminal_fact VALUES(?,?,?,?,?,?,?,?)", fact)
+            with self.assertRaisesRegex(ValueError, "duplicate matching"):
+                call()
+            self.assertEqual(("active", None, None), tuple(db.execute(
+                "SELECT state,result_json,released FROM supervisor_pool_action_claims WHERE action_key=?",
+                (key,)).fetchone()))
+            self.assertEqual(0, db.execute("SELECT count(*) FROM audit WHERE action=? AND entity_id=?",
+                ("supervisor_pool_action_reconciled", key)).fetchone()[0])
+            db.execute("DELETE FROM fixture_terminal_fact WHERE rowid=(SELECT max(rowid) FROM fixture_terminal_fact)")
+            db.execute("UPDATE fixture_terminal_fact SET action_key='other-action'")
+            with self.assertRaisesRegex(ValueError, "missing or duplicate"):
+                call()
+            db.execute("UPDATE fixture_terminal_fact SET action_key=?", (key,))
+            db.execute("UPDATE fixture_terminal_fact SET work_key='other-work'")
+            with self.assertRaisesRegex(ValueError, "exact action"):
+                call()
+            db.execute("UPDATE fixture_terminal_fact SET work_key=?", (self.work_key,))
+            db.execute("UPDATE fixture_terminal_fact SET execution_fence='wrong:1'")
+            with self.assertRaisesRegex(ValueError, "exact action"):
+                call()
+            db.execute("UPDATE fixture_terminal_fact SET execution_fence=?",
+                       (original["execution_fence"],))
+            db.execute("UPDATE fixture_terminal_fact SET source_fence='attempt-generation:2'")
+            with self.assertRaisesRegex(ValueError, "digest"):
+                call()
+            db.execute("UPDATE fixture_terminal_fact SET source_fence=?", (fact[5],))
+            db.execute("UPDATE fixture_terminal_fact SET source_identity='other-task:attempt:1'")
+            with self.assertRaisesRegex(ValueError, "digest"):
+                call()
+            db.execute("UPDATE fixture_terminal_fact SET source_identity=?", (fact[4],))
+            db.execute("UPDATE fixture_terminal_fact SET evidence=?", (b"changed fixture record",))
+            with self.assertRaisesRegex(ValueError, "digest"):
+                call()
+            db.execute("UPDATE fixture_terminal_fact SET evidence=?", (fact[7],))
+            with self.assertRaisesRegex(ValueError, "digest"):
+                call("0" * 64)
+            self.assertEqual(0, db.execute("SELECT count(*) FROM audit WHERE action=? AND entity_id=?",
+                ("supervisor_pool_action_reconciled", key)).fetchone()[0])
+            self.assertTrue(call()["reconciled"])
+            self.assertFalse(call()["reconciled"])
+            replay = self.invoke("owner", "action-claim", lease_path,
+                                 "--work-key", self.work_key, "--action-key", key)
+            self.assertEqual((False, "released"), (replay["claimed"], replay["state"]))
+        finally:
+            engine.close()
+            self.invoke("owner", "end", lease_path)
+
+    def test_local_evidence_bundle_cli_rejects_ambiguity_and_reconciles_exactly(self):
+        engine, lease_path, _, key = self._reconciliation_fixture("bundle-cli")
+        db = engine.db
+        bundle = self.root / "terminal-bundle.sqlite3"
+        receipt = self.root / "review.json"
+        try:
+            db.execute("UPDATE supervisor_pool_action_claims SET expires=? WHERE action_key=?",
+                       (time.time() - 1, key))
+            row = db.execute("SELECT * FROM supervisor_pool_action_claims WHERE action_key=?", (key,)).fetchone()
+            original = {name: row[name] for name in supervisor_pool.ACTION_ORIGINAL_FIELDS}
+            record = b"synthetic independent terminal record"
+            fact = (key, self.work_key, original["owner_id"], original["owner_generation"],
+                    original["supervisor_id"], original["generation"], original["execution_fence"],
+                    "fixture-terminal-source", "fixture-occurrence:1", "fixture-attempt:1",
+                    "completed", record)
+            with sqlite3.connect(bundle) as source:
+                source.execute("CREATE TABLE terminal_records(action_key TEXT,work_key TEXT,owner_id TEXT,"
+                    "owner_generation INTEGER,supervisor_id TEXT,generation INTEGER,execution_fence TEXT,"
+                    "source TEXT,source_identity TEXT,source_fence TEXT,outcome TEXT,record BLOB)")
+                source.execute("INSERT INTO terminal_records VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", fact)
+            os.chmod(bundle, 0o600)
+            envelope = {"original": original, "source": fact[7], "source_identity": fact[8],
+                        "source_fence": fact[9], "outcome": fact[10],
+                        "record_sha256": hashlib.sha256(record).hexdigest()}
+            digest = hashlib.sha256(json.dumps(envelope, sort_keys=True,
+                separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()).hexdigest()
+            review = {"schema_version": 1, **envelope, "evidence_sha256": digest}
+            receipt.write_text(json.dumps(review), encoding="utf-8")
+            os.chmod(receipt, 0o600)
+            base = [sys.executable, "-m", "lido_orchestrator.supervisor_memory_cli", "--db", str(self.db),
+                    "action-reconcile-evidence", "--supervisor", "owner", "--generation", "1",
+                    "--lease-file", str(lease_path), "--work-key", self.work_key,
+                    "--action-key", key, "--bundle-file", str(bundle), "--review-file", str(receipt)]
+            def invoke(execute=False):
+                return subprocess.run(base + (["--execute"] if execute else []),
+                    input=self.tokens["owner"] + "\n", text=True, capture_output=True,
+                    cwd=Path(__file__).resolve().parents[1], timeout=15)
+            self.assertFalse(json.loads(invoke().stdout)["execute"])
+            self.assertEqual("active", db.execute("SELECT state FROM supervisor_pool_action_claims WHERE action_key=?",
+                                                   (key,)).fetchone()[0])
+            with sqlite3.connect(bundle) as source:
+                source.execute("INSERT INTO terminal_records VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", fact)
+            self.assertEqual(2, invoke(True).returncode)
+            self.assertEqual(("active", None, None), tuple(db.execute(
+                "SELECT state,result_json,released FROM supervisor_pool_action_claims WHERE action_key=?",
+                (key,)).fetchone()))
+            self.assertEqual(0, db.execute("SELECT count(*) FROM audit WHERE action=? AND entity_id=?",
+                ("supervisor_pool_action_reconciled", key)).fetchone()[0])
+            with sqlite3.connect(bundle) as source:
+                source.execute("DELETE FROM terminal_records WHERE rowid=(SELECT max(rowid) FROM terminal_records)")
+                source.execute("INSERT INTO terminal_records VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                               ("other-action", *fact[1:]))
+            self.assertEqual(2, invoke(True).returncode)
+            with sqlite3.connect(bundle) as source:
+                source.execute("DELETE FROM terminal_records WHERE action_key='other-action'")
+                source.execute("UPDATE terminal_records SET source_fence='wrong-attempt'")
+            self.assertEqual(2, invoke(True).returncode)
+            with sqlite3.connect(bundle) as source:
+                source.execute("UPDATE terminal_records SET source_fence=?", (fact[9],))
+                source.execute("UPDATE terminal_records SET record=?", (b"tampered",))
+            self.assertEqual(2, invoke(True).returncode)
+            with sqlite3.connect(bundle) as source:
+                source.execute("UPDATE terminal_records SET record=?", (record,))
+                source.execute("DELETE FROM terminal_records")
+            self.assertEqual(2, invoke(True).returncode)
+            with sqlite3.connect(bundle) as source:
+                source.execute("INSERT INTO terminal_records VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", fact)
+            bad_review = {**review, "source": "unqualified-other-source"}
+            receipt.write_text(json.dumps(bad_review), encoding="utf-8")
+            self.assertEqual(2, invoke(True).returncode)
+            stale_envelope = {**envelope, "original": {**original, "expires": original["expires"] - 1}}
+            stale_digest = hashlib.sha256(json.dumps(stale_envelope, sort_keys=True,
+                separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()).hexdigest()
+            receipt.write_text(json.dumps({"schema_version": 1, **stale_envelope,
+                                           "evidence_sha256": stale_digest}), encoding="utf-8")
+            self.assertEqual(2, invoke(True).returncode)
+            receipt.write_text(json.dumps(review), encoding="utf-8")
+            os.chmod(receipt, 0o644)
+            self.assertEqual(2, invoke(True).returncode)
+            os.chmod(receipt, 0o600)
+            result = invoke(True)
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertTrue(json.loads(result.stdout)["reconciled"])
+            result = invoke(True)
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertFalse(json.loads(result.stdout)["reconciled"])
+            replay = self.invoke("owner", "action-claim", lease_path,
+                                 "--work-key", self.work_key, "--action-key", key)
+            self.assertEqual((False, "released"), (replay["claimed"], replay["state"]))
+        finally:
+            engine.close()
+            self.invoke("owner", "end", lease_path)
 
     def test_simultaneous_scoped_claims_have_one_atomic_winner(self):
         action_key = self.work_key + "::action:fixture-read-race"

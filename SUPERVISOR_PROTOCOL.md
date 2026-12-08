@@ -76,6 +76,14 @@ establishes the prior action did not occur; changing the key alone is not
 authorization. Claim records coordinate scoped supervisors only: they do not
 approve, dispatch, create provider authority, or replace any existing fence.
 
+For a separately qualified exact terminal record, the protected local
+`lido-memory action-reconcile-evidence` command previews a reviewed bundle by
+default and resolves one expired key only with `--execute`. Follow
+[TERMINAL_EVIDENCE_QUALIFICATION.md](TERMINAL_EVIDENCE_QUALIFICATION.md);
+claim expiry or a bundle assertion alone is not terminal evidence. No source
+is qualified by this package, and live reconciliation remains on HOLD until
+the exact source and record have been independently reviewed.
+
 Takeover does not re-enable recipient bindings. Inactive/orphaned reaping disables them; an explicitly unbound recipient remains disabled after takeover until a trusted-local operator binds it again. SMTP claims are restricted to the configured exact recipient, events owned by that active supervisor generation, and supervisor-notifiable event types. Unscoped tasks and events for another supervisor are not sent. Comment claims require their original exact recipient binding and an active target generation; immediately before SMTP, the adapter rechecks emergency stop, current generation, canonical issue owner, and recipient route for comments, and emergency stop, current generation, and recipient route for worker events. SMTP remains an external side effect and cannot be transactionally coupled with a remote mail server; a stop or lifecycle change after the final local check cannot recall a send already in flight.
 
 No mailbox reader, event listener, or automatic recovery worker is included in the public package. Event routing handles authoritative local events but does not approve or dispatch tasks. The worker association is a label, not proof of worker authentication or execution.

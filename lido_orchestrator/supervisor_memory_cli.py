@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .engine import Engine
-from . import execution_lease, supervisor_memory, supervisor_pool, stateless_shift
+from . import execution_lease, supervisor_memory, supervisor_pool, stateless_shift, terminal_evidence_bundle
 
 MAX_LEASE_JSON_BYTES = 2_048
 MAX_SUMMARY_FILE_BYTES = supervisor_memory.MAX_SUMMARY_CHARS * 4
@@ -183,6 +183,16 @@ def _parser() -> argparse.ArgumentParser:
         if name == "action-release":
             command.add_argument("--result-file", required=True)
 
+    reconcile = commands.add_parser("action-reconcile-evidence",
+        help="preview or explicitly reconcile one expired action from a qualified local evidence bundle")
+    identity(reconcile)
+    reconcile.add_argument("--lease-file", required=True)
+    reconcile.add_argument("--work-key", required=True)
+    reconcile.add_argument("--action-key", required=True)
+    reconcile.add_argument("--bundle-file", required=True)
+    reconcile.add_argument("--review-file", required=True)
+    reconcile.add_argument("--execute", action="store_true", help="commit the exact reviewed reconciliation")
+
     enroll = commands.add_parser("stateless-provision", help="trusted-local provisioning of one stateless shift identity")
     enroll.add_argument("--identity", required=True)
     enroll.add_argument("--project", required=True)
@@ -259,6 +269,18 @@ def _shift_invocation(path_text: str) -> stateless_shift.Invocation:
 
 
 def _run(args: argparse.Namespace, token: str) -> dict[str, Any]:
+    if args.operation == "action-reconcile-evidence":
+        review = terminal_evidence_bundle.read_review(args.review_file)
+        original = review["original"]
+        if original["action_key"] != args.action_key or original["work_key"] != args.work_key:
+            raise ValueError("review receipt does not name exact action and work key")
+        fact = terminal_evidence_bundle.read_record(args.bundle_file, original, review)
+        if not args.execute:
+            return {"operation": args.operation, "execute": False,
+                    "action_key": args.action_key, "work_key": args.work_key,
+                    "source": fact["source"], "source_identity": fact["source_identity"],
+                    "source_fence": fact["source_fence"], "outcome": fact["outcome"],
+                    "evidence_sha256": review["evidence_sha256"]}
     if args.operation.startswith("stateless-") or args.operation.startswith("shift-"):
         engine = Engine(args.db)
         try:
@@ -330,6 +352,18 @@ def _run(args: argparse.Namespace, token: str) -> dict[str, Any]:
             return {"operation": "begin", "lease": lease.__dict__}
 
         lease = _lease(args.lease_file, args.supervisor, args.generation)
+        if args.operation == "action-reconcile-evidence":
+            def read_terminal(current):
+                record = terminal_evidence_bundle.read_record(args.bundle_file, current, review)
+                return {**{name: record[name] for name in record if name != "record"},
+                        "evidence": record["record"]}
+            result = supervisor_pool.reconcile_expired_action_from_reader(
+                db, args.supervisor, args.generation, token, args.work_key, args.action_key,
+                lease=lease, expected=original, outcome=review["outcome"],
+                evidence_sha256=review["evidence_sha256"], read_terminal=read_terminal,
+                supported_sources=frozenset({review["source"]}),
+                clock=engine.clock, stale_seconds=stale)
+            return {"operation": args.operation, "execute": True, **result}
         if args.operation == "renew":
             renewed = execution_lease.renew(
                 db, lease, token=token, ttl_seconds=args.ttl_seconds, stale_seconds=stale)
