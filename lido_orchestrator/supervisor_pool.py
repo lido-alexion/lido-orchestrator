@@ -7,6 +7,7 @@ in Engine.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import re
 import sqlite3
@@ -22,6 +23,10 @@ MAX_SUMMARY_CHARS = 4000
 ACTION_CLAIM_TTL = 30 * 60
 MAX_ACTION_CLAIMS = 2000
 MAX_ACTION_RESULT_BYTES = 16 * 1024
+MAX_RECONCILIATION_EVIDENCE_BYTES = 64 * 1024
+ACTION_ORIGINAL_FIELDS = ("action_key", "work_key", "owner_id", "owner_generation",
+                          "supervisor_id", "generation", "state", "started",
+                          "last_activity", "expires", "execution_fence")
 
 
 def initialize(conn: sqlite3.Connection) -> None:
@@ -110,6 +115,8 @@ def action_list(conn: sqlite3.Connection, actor_id: str, generation: int, token:
         for row in rows[:limit]:
             state=_expire_action_claim(conn,row,now=now)
             items.append({"action_key":row["action_key"],"work_key":row["work_key"],
+                "original":{field:(state if field == "state" else row[field])
+                            for field in ACTION_ORIGINAL_FIELDS},
                 "owner":row["owner_id"],"owner_generation":row["owner_generation"],
                 "supervisor":row["supervisor_id"],"generation":row["generation"],"state":state,
                 "started":row["started"],"last_activity":row["last_activity"],"expires":row["expires"],
@@ -229,6 +236,151 @@ def action_release(conn: sqlite3.Connection, actor_id: str, generation: int, tok
     except Exception:
         if conn.in_transaction: conn.execute("ROLLBACK")
         raise
+
+
+def reconcile_expired_action(conn: sqlite3.Connection, actor_id: str, generation: int,
+                             token: str, work_key: str, action_key: str, *, lease,
+                             expected: dict[str, Any], outcome: str, evidence_sha256: str,
+                             verify_terminal: Callable[[dict[str, Any]], tuple[str, bytes]],
+                             clock: Callable[[], float] | None = None,
+                             stale_seconds: int = 10_800) -> dict[str, Any]:
+    """Resolve one expired legacy claim using an independently verified terminal fact.
+
+    The caller supplies a trusted, read-only verifier that obtains evidence from
+    the authoritative action-specific fence. It must return (outcome, evidence
+    bytes). No replay or process inspection is performed by this generic API.
+    """
+    _validate_action_key(work_key, action_key)
+    if (not isinstance(expected, dict) or set(expected) != set(ACTION_ORIGINAL_FIELDS)
+            or expected["action_key"] != action_key or expected["work_key"] != work_key
+            or outcome not in ("completed", "not_started", "failed")
+            or not isinstance(evidence_sha256, str)
+            or re.fullmatch(r"[0-9a-f]{64}", evidence_sha256) is None
+            or not callable(verify_terminal)):
+        raise ValueError("exact original claim and verified terminal evidence are required")
+    if conn.in_transaction:
+        raise ValueError("claim reconciliation requires an idle connection")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        now = supervisor_memory._transaction_time(None, clock)
+        supervisor_memory._authorize(conn, actor_id, generation, token, now, stale_seconds)
+        supervisor_memory._fence(conn, actor_id, generation, token, lease, now, stale_seconds)
+        _authorized_action_scope(conn, actor_id, generation, work_key,
+                                 now=now, stale_seconds=stale_seconds)
+        stop = conn.execute("SELECT value FROM control WHERE key='emergency_stop'").fetchone()
+        if stop is None or stop[0] != "0":
+            raise ValueError("emergency stop blocks claim reconciliation")
+        row = conn.execute("SELECT * FROM supervisor_pool_action_claims WHERE action_key=?",
+                           (action_key,)).fetchone()
+        if row is None or any(row[field] != expected[field] for field in ACTION_ORIGINAL_FIELDS):
+            # An exact retry has a released state, but every original field
+            # except state must still match the first resolution's snapshot.
+            if row is None or row["state"] != "released" or any(
+                    row[field] != expected[field] for field in ACTION_ORIGINAL_FIELDS if field != "state"):
+                raise ValueError("original action claim changed; preserve for review")
+            audits = conn.execute("SELECT details FROM audit WHERE action=? AND entity_id=?",
+                                  ("supervisor_pool_action_reconciled", action_key)).fetchall()
+            result = {"outcome": outcome, "evidence_sha256": evidence_sha256}
+            if (len(audits) != 1 or json.loads(audits[0][0]).get("original") != expected
+                    or json.loads(audits[0][0]).get("result") != result
+                    or row["result_json"] != _action_json(result) or row["released"] is None):
+                raise ValueError("conflicting or incomplete claim reconciliation")
+            supervisor_memory._recheck(conn, actor_id, generation, token, lease,
+                                       now=now, clock=clock or time.time, stale_seconds=stale_seconds)
+            commit_now = supervisor_memory._transaction_time(None, clock)
+            _authorized_action_scope(conn, actor_id, generation, work_key,
+                                     now=commit_now, stale_seconds=stale_seconds)
+            conn.execute("COMMIT")
+            return {"action_key": action_key, "reconciled": False, "state": "released",
+                    "result": result}
+        if (expected["state"] not in ("active", "needs_review")
+                or row["expires"] > now or row["result_json"] is not None
+                or row["released"] is not None):
+            raise ValueError("action is live, already released, or ambiguous")
+        verified_outcome, evidence = verify_terminal(dict(row))
+        if (verified_outcome != outcome or type(evidence) is not bytes
+                or not 1 <= len(evidence) <= MAX_RECONCILIATION_EVIDENCE_BYTES
+                or not hmac.compare_digest(hashlib.sha256(evidence).hexdigest(), evidence_sha256)):
+            raise ValueError("terminal evidence verification disagrees with reviewed digest or outcome")
+        result = {"outcome": outcome, "evidence_sha256": evidence_sha256}
+        result_json = _action_json(result)
+        where = " AND ".join(f"{field}=?" for field in ACTION_ORIGINAL_FIELDS)
+        changed = conn.execute(
+            f"UPDATE supervisor_pool_action_claims SET state='released',result_json=?,released=? WHERE {where}",
+            (result_json, now, *(expected[field] for field in ACTION_ORIGINAL_FIELDS)))
+        if changed.rowcount != 1:
+            raise ValueError("original action claim changed during reconciliation")
+        conn.execute("INSERT INTO audit(at,action,entity_id,details) VALUES(?,?,?,?)",
+                     (now, "supervisor_pool_action_reconciled", action_key,
+                      json.dumps({"original": expected, "result": result,
+                                  "resolved_by": actor_id, "resolved_generation": generation},
+                                 sort_keys=True, separators=(",", ":"))))
+        stop = conn.execute("SELECT value FROM control WHERE key='emergency_stop'").fetchone()
+        if stop is None or stop[0] != "0":
+            raise ValueError("emergency stop blocks claim reconciliation")
+        supervisor_memory._recheck(conn, actor_id, generation, token, lease,
+                                   now=now, clock=clock or time.time, stale_seconds=stale_seconds)
+        commit_now = supervisor_memory._transaction_time(None, clock)
+        _authorized_action_scope(conn, actor_id, generation, work_key,
+                                 now=commit_now, stale_seconds=stale_seconds)
+        conn.execute("COMMIT")
+        return {"action_key": action_key, "reconciled": True, "state": "released",
+                "result": result}
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+
+
+def reconcile_expired_action_from_reader(conn: sqlite3.Connection, actor_id: str,
+                                         generation: int, token: str, work_key: str,
+                                         action_key: str, *, lease, expected: dict[str, Any],
+                                         outcome: str, evidence_sha256: str,
+                                         read_terminal: Callable[[dict[str, Any]], dict[str, Any]],
+                                         supported_sources: frozenset[str],
+                                         clock: Callable[[], float] | None = None,
+                                         stale_seconds: int = 10_800) -> dict[str, Any]:
+    """Trusted-local caller path for an independently read terminal record.
+
+    The reader must obtain an authoritative, immutable action-specific record;
+    it must not build a fact from caller input. This library cannot attest the
+    reader or establish a provider outcome by itself. The trusted caller must
+    supply a fixed, reviewed source allowlist; no source is enabled by default.
+    """
+    if (not callable(read_terminal) or type(supported_sources) is not frozenset
+            or not supported_sources or any(
+                not isinstance(source, str) or not source.strip()
+                for source in supported_sources)):
+        raise ValueError("trusted terminal reader and supported source allowlist are required")
+
+    def verify(original: dict[str, Any]) -> tuple[str, bytes]:
+        fact = read_terminal(original)
+        required = {"action_key", "work_key", "execution_fence", "source",
+                    "source_identity", "source_fence", "outcome", "evidence"}
+        if not isinstance(fact, dict) or set(fact) != required:
+            raise ValueError("authoritative terminal fact is incomplete")
+        if (fact["action_key"] != original["action_key"]
+                or fact["work_key"] != original["work_key"]
+                or fact["execution_fence"] != original["execution_fence"]
+                or fact["outcome"] not in ("completed", "not_started", "failed")
+                or any(not isinstance(fact[name], str) or not fact[name].strip()
+                       for name in ("source", "source_identity", "source_fence"))
+                or fact["source"] not in supported_sources
+                or type(fact["evidence"]) is not bytes
+                or not 1 <= len(fact["evidence"]) <= MAX_RECONCILIATION_EVIDENCE_BYTES):
+            raise ValueError("terminal fact does not match exact action or source fence")
+        envelope = {"original": {field: original[field] for field in ACTION_ORIGINAL_FIELDS},
+                    "source": fact["source"], "source_identity": fact["source_identity"],
+                    "source_fence": fact["source_fence"], "outcome": fact["outcome"],
+                    "record_sha256": hashlib.sha256(fact["evidence"]).hexdigest()}
+        encoded = json.dumps(envelope, sort_keys=True, separators=(",", ":"),
+                             ensure_ascii=False, allow_nan=False).encode()
+        return fact["outcome"], encoded
+
+    return reconcile_expired_action(
+        conn, actor_id, generation, token, work_key, action_key, lease=lease,
+        expected=expected, outcome=outcome, evidence_sha256=evidence_sha256,
+        verify_terminal=verify, clock=clock, stale_seconds=stale_seconds)
 
 
 def _json(value: dict[str, Any]) -> tuple[str, bytes]:

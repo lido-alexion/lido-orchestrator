@@ -101,3 +101,56 @@ dispatch, task/attempt ownership, role separation, external scheduling, and
 release activation still need their own evidence and authorization. A real
 switch and reverse procedure remain separate operator decisions; preserve
 the stopped current database and all post-backup history during rollback.
+
+### Expired legacy action claim reconciliation (#32 prerequisite)
+
+`supervisor_pool.reconcile_expired_action` is a trusted-local **library** API
+for one reviewed expired `supervisor_pool_action_claims` row. There is no
+automatic reaper. An authorized current owner or exact active
+delegate presents its own token and current #19 lease, the complete original
+row identity/state/fence from `action-list`'s `original` snapshot, an expected
+terminal outcome (`completed`, `not_started`, or `failed`), a lowercase SHA-256
+digest, and a trusted read-only `verify_terminal(original)` callback. The
+callback must independently inspect the action's authoritative task/attempt,
+dispatch, process, or release-operation fence and return the terminal outcome
+and the exact evidence bytes. A prompt, checkpoint, claim expiry, or caller
+assertion is not verification. Inconclusive evidence must reject.
+
+For a trusted local caller with an independently readable terminal record,
+`supervisor_pool.reconcile_expired_action_from_reader` wraps that API. Its
+`read_terminal(original)` reader must return the exact action key, work key,
+claim execution fence, authoritative source name, source identity and fence,
+terminal outcome, and raw immutable record bytes. The caller must pass a fixed
+nonempty `supported_sources` frozenset; the wrapper rejects any source outside
+it, as well as missing fields or identity/fence mismatches. This allowlist is
+only a trusted-local configuration gate, not proof of source authority. The
+reviewed SHA-256 is over canonical
+UTF-8 JSON with sorted keys and compact separators: `original` (the complete
+original claim snapshot), `source`, `source_identity`, `source_fence`, `outcome`,
+and `record_sha256` (SHA-256 of the raw record bytes). The operator must compute
+and review this digest from an independent source before calling. A
+caller-supplied fact document alone is not source qualification. The reader is trusted in-process code; the
+wrapper cannot attest its source. The explicit `action-reconcile-evidence` CLI
+accepts a protected local SQLite bundle and separate reviewed receipt,
+previews by default, and invokes this same transaction only with `--execute`.
+It does not qualify a production source or bind arbitrary action keys to
+authoritative task/attempt or provider terminal records. Production
+reconciliation still requires independently reviewed source qualification and
+exact terminal facts for each claim. Synthetic fixture receipts demonstrate
+the contract only. See
+[TERMINAL_EVIDENCE_QUALIFICATION.md](TERMINAL_EVIDENCE_QUALIFICATION.md) for
+the source qualification and current review-held decision.
+
+The transaction checks expiry, exact original fields, scope, lease, emergency
+stop, verifier result, and digest, then rechecks owner/delegate scope at a fresh
+commit-time clock reading. A stale owner or delegate rolls back the claim and
+audit. A successful resolution changes only the claim state to
+`released`, its result, and release time. Original owner, actor, generation,
+start/activity/expiry, and execution fence remain intact; one audit record
+stores the original snapshot, resolver identity, outcome, and evidence digest.
+An exact retry returns `reconciled: false`; conflicting retries and failed
+audit writes roll back. The stable action key stays terminal and cannot be
+reclaimed or replayed. Unverified `active` or `needs_review` claims continue
+to block `cutover`; a verified resolved row passes the existing guard, while
+the cross-contract claim fence still blocks reuse of its action occurrence.
+This API does not authorize any actual cutover, dispatch, or provider action.

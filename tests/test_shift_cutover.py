@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 from lido_orchestrator.engine import Engine
-from lido_orchestrator import shift_migration, stateless_shift
+from lido_orchestrator import execution_lease, shift_migration, stateless_shift, supervisor_pool
 
 
 class ShiftCutoverTests(unittest.TestCase):
@@ -109,6 +109,39 @@ class ShiftCutoverTests(unittest.TestCase):
                                             key + "::action:supervisor:stable", now=51)
         self.assertFalse(claim["claimed"])
         self.assertEqual(claim["source"], "supervisor_pool_action_claims")
+
+    def test_verified_expired_legacy_resolution_satisfies_cutover_guard(self):
+        self.migrate()
+        key = self.keys[0]
+        action = key + "::action:reviewed"
+        token = "synthetic-legacy-token-" + "x" * 32
+        self.db.execute("UPDATE supervisors SET token_hash=?,heartbeat=35,lifecycle='active' WHERE id='legacy'",
+                        (hashlib.sha256(token.encode()).hexdigest(),))
+        self.db.execute("INSERT INTO responsibilities(supervisor_id,generation,work_key,description,created,updated) "
+                        "VALUES('legacy',1,?,'synthetic',1,1)", (key,))
+        self.db.execute("INSERT INTO responsibility_owners VALUES(?,'legacy',1,1)", (key,))
+        lease = execution_lease.acquire(self.db, "legacy", generation=1, token=token,
+                                        ttl_seconds=100, now=35)
+        self.db.execute("INSERT INTO supervisor_pool_action_claims"
+                        "(action_key,work_key,owner_id,owner_generation,supervisor_id,generation,"
+                        "state,started,last_activity,expires,execution_fence) "
+                        "VALUES(?,?,'legacy',1,'legacy',1,'needs_review',1,1,20,'old:1')",
+                        (action, key))
+        row = self.db.execute("SELECT * FROM supervisor_pool_action_claims WHERE action_key=?", (action,)).fetchone()
+        expected = {field: row[field] for field in supervisor_pool.ACTION_ORIGINAL_FIELDS}
+        evidence = b"synthetic terminal action fence"
+        result = supervisor_pool.reconcile_expired_action(
+            self.db, "legacy", 1, token, key, action, lease=lease, expected=expected,
+            outcome="completed", evidence_sha256=hashlib.sha256(evidence).hexdigest(),
+            verify_terminal=lambda _: ("completed", evidence), clock=lambda: 35)
+        self.assertTrue(result["reconciled"])
+        shift_migration.cutover(self.db, self.manifest,
+            {item: self.project for item in self.keys}, actor="fixture", trusted_local=True, now=40)
+        self.assertEqual("released", self.db.execute(
+            "SELECT state FROM supervisor_pool_action_claims WHERE action_key=?", (action,)).fetchone()[0])
+        run = stateless_shift.begin(self.db, "new", self.token, work_key=key, now=50)
+        self.assertFalse(stateless_shift.claim_action(self.db, "new", self.token, run,
+            key, key + "::action:supervisor:reviewed", now=51)["claimed"])
 
     def test_failed_cutover_audit_rolls_back_writer_switch(self):
         self.migrate()
