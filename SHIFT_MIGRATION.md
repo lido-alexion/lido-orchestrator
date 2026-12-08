@@ -154,3 +154,114 @@ reclaimed or replayed. Unverified `active` or `needs_review` claims continue
 to block `cutover`; a verified resolved row passes the existing guard, while
 the cross-contract claim fence still blocks reuse of its action occurrence.
 This API does not authorize any actual cutover, dispatch, or provider action.
+
+### One-time legacy ambiguity quarantine (Epic #26 correction)
+
+The accepted terminal-evidence audit found no qualifying terminal record for
+the 34 historical unresolved action claims. Do not assign `completed`,
+`failed`, or `not_started` to them. The separate
+`lido-memory action-quarantine-legacy` operation records an administrator's
+reviewed decision that each exact old action is **permanently abandoned and
+must never be replayed** while its terminal outcome remains **unknown**. It
+does not reconcile terminal evidence, release a claim, or change any original
+`supervisor_pool_action_claims` field. The comprehensive Epic #32 terminal
+evidence and claims-management enhancement remains deferred.
+
+Prepare one local, current-user-owned mode-0600 JSON manifest inside a
+current-user-owned mode-0700 directory, with no symlink in its path. Its shape
+is exactly:
+
+```json
+{
+  "schema_version": 1,
+  "authorization": {
+    "reference": "ADMIN-REVIEW-26-001",
+    "reviewed": true,
+    "reason": "Independent review found no qualifying terminal record."
+  },
+  "claims": [
+    {
+      "action_key": "work:project:item::action:stable-id",
+      "work_key": "work:project:item",
+      "owner_id": "canonical-owner",
+      "owner_generation": 1,
+      "supervisor_id": "original-actor",
+      "generation": 1,
+      "state": "needs_review",
+      "started": 1.0,
+      "last_activity": 1.0,
+      "expires": 2.0,
+      "execution_fence": "original-execution:1",
+      "result_json": null,
+      "released": null
+    }
+  ]
+}
+```
+
+The example values are placeholders. Obtain all 13 original fields from a
+read-only snapshot of the actual claim rows, preserve the exact stored numeric
+values, and independently review the authorization reference and reason.
+`action-list` may expire an active claim, so use a read-only SQLite query or
+backup when preparing the manifest. The manifest may contain at most 100
+distinct claims; one execution handles the reviewed 34 as one atomic batch.
+Keep the private manifest and authorization record outside the public source
+export and protect the resolver's token and lease file separately.
+
+With the current authenticated canonical owner or exact active delegate for
+**every** work key and a live #19 execution lease, preview locally:
+
+```sh
+lido-memory --db DB action-quarantine-legacy --supervisor CURRENT_ID \
+  --generation CURRENT_GENERATION --lease-file LEASE.json \
+  --manifest-file PRIVATE_MANIFEST.json < TOKEN_FILE
+```
+
+Preview checks only the protected manifest and does not open the database.
+Record the preview's `manifest_sha256` in a separate, independently reviewed
+administrator approval record. The `reviewed: true` manifest field and its
+reference/reason are form checks; they do not prove administrator approval.
+After checking the complete batch, administrator authorization, exact scope,
+lease, emergency stop, and current rows, repeat with `--execute` and the exact
+approved digest:
+
+```sh
+lido-memory --db DB action-quarantine-legacy --supervisor CURRENT_ID \
+  --generation CURRENT_GENERATION --lease-file LEASE.json \
+  --manifest-file PRIVATE_MANIFEST.json \
+  --approved-manifest-sha256 INDEPENDENTLY_APPROVED_SHA256 --execute < TOKEN_FILE
+```
+
+The protected manifest reader opens each path component without following
+symlinks, checks the opened directory and file descriptors, reads the bounded
+file twice, and rejects changed content, metadata, or path identity. Execution
+rejects a merely valid manifest whose digest differs from the separately
+approved exact digest before opening the database. Execution then
+rechecks these inside one immediate transaction and again before commit. A
+missing, changed, unexpired, released, or result-bearing row rejects the
+whole batch. Exact retries with the same manifest and resolver execution
+fence are idempotent; a conflicting or partial retry rejects. The append-only
+quarantine table and audit store each full original snapshot and digest,
+owner and resolver generations, resolver execution fence, authorization
+reference and reason, fixed disposition code, timestamp, and batch digest.
+
+The 27-key cutover blocker excludes only an unresolved claim whose **current
+full row** and audit exactly match its quarantine record. It reports the
+excluded count and keys as `quarantined_action_count` and
+`quarantined_action_keys`. A changed or unquarantined unresolved row still
+blocks. The original stable key remains occupied and never becomes replayable.
+This source change does not execute the disposition on any live database and
+does not authorize cutover, deployment, provider action, or service selection.
+For code rollback **after quarantine**, stop all writers and prevent any
+previous-release `action-list`, `action-claim`, `action-renew`, or
+`action-release` command from touching quarantined expired `active` keys. The
+previous release does not know the quarantine exception and may change the
+frozen `active` state to `needs_review`. Preserve the current database together
+with its WAL, SHM, and journal sidecars, plus every post-backup claim,
+quarantine, and audit record, before following the reviewed SQLite-aware
+backup/restore procedure. Do not open the current database with previous
+action commands until those keys are fenced. If any original row has changed,
+the exact quarantine no longer qualifies; cutover must remain blocked and the
+claim needs fresh administrator review. Restoring an older backup must not
+erase the disposition or justify replay. An older binary tolerating the
+additive table is not operational compatibility for frozen active claims.

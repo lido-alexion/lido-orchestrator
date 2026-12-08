@@ -16,6 +16,8 @@ import time
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from . import action_quarantine
+
 
 SOURCE = "supervisor_pool_checkpoints"
 BASELINE = "shift_checkpoint_baselines"
@@ -231,6 +233,37 @@ def cutover(conn: sqlite3.Connection, expected: Sequence[Mapping[str, Any]],
         if conn.execute("SELECT 1 FROM stateless_shift_checkpoints LIMIT 1").fetchone():
             raise ValueError("stateless checkpoints already exist; preserve for review")
         keys = tuple(sorted(entries))
+        action_prefixes = tuple(key + "::action:" for key in keys)
+        quarantined_keys = set()
+        # Inspect the append-only records independently of current claim rows.
+        # A missing or changed original must not disappear from this guard or
+        # pass through the ordinary released-claim shortcut below.
+        quarantine_rows = conn.execute("""SELECT q.*,
+            c.work_key AS claim_work_key FROM supervisor_pool_action_quarantine q
+            LEFT JOIN supervisor_pool_action_claims c ON c.action_key=q.action_key""").fetchall()
+        for record in quarantine_rows:
+            action_key, work_key, claim_work_key = (record["action_key"], record["work_key"],
+                                                    record["claim_work_key"])
+            try:
+                snapshot = json.loads(record["original_json"])
+            except (TypeError, ValueError) as exc:
+                raise ValueError("quarantine record has invalid original snapshot") from exc
+            if (type(snapshot) is not dict or type(snapshot.get("action_key")) is not str
+                    or type(snapshot.get("work_key")) is not str):
+                raise ValueError("quarantine record has invalid original snapshot")
+            if (work_key not in entries and claim_work_key not in entries
+                    and snapshot["work_key"] not in entries
+                    and not action_key.startswith(action_prefixes)
+                    and not snapshot["action_key"].startswith(action_prefixes)):
+                continue
+            if work_key not in entries or not action_key.startswith(work_key + "::action:"):
+                raise ValueError("quarantine record has unexpected cutover work mapping")
+            original = conn.execute("SELECT * FROM supervisor_pool_action_claims WHERE action_key=?",
+                                    (action_key,)).fetchone()
+            if (original is None or original["work_key"] != work_key
+                    or not action_quarantine.matching_record(conn, original)):
+                raise ValueError("quarantined legacy action original is missing or changed")
+            quarantined_keys.add(action_key)
         for key in keys:
             project = project_by_key[key]
             if conn.execute("SELECT 1 FROM projects WHERE id=?", (project,)).fetchone() is None:
@@ -244,9 +277,12 @@ def cutover(conn: sqlite3.Connection, expected: Sequence[Mapping[str, Any]],
                       AND g.project=s.project_id AND g.work_key=s.work_key AND g.role='supervisor'))
                 LIMIT 1""", (project, key)).fetchone() is None:
                 raise ValueError("cutover work scope has no active supervisor enrollment")
-            if conn.execute("SELECT 1 FROM supervisor_pool_action_claims WHERE work_key=? "
-                            "AND (state!='released' OR result_json IS NULL OR released IS NULL) LIMIT 1",
-                            (key,)).fetchone():
+            for claim in conn.execute("SELECT * FROM supervisor_pool_action_claims WHERE work_key=?",
+                                      (key,)).fetchall():
+                if claim["action_key"] in quarantined_keys:
+                    continue
+                if claim["state"] == "released" and claim["result_json"] is not None and claim["released"] is not None:
+                    continue
                 raise ValueError("legacy action remains active, ambiguous, or incomplete")
             if conn.execute("SELECT 1 FROM stateless_shift_action_claims WHERE work_key=? LIMIT 1",
                             (key,)).fetchone():
@@ -294,9 +330,13 @@ def cutover(conn: sqlite3.Connection, expected: Sequence[Mapping[str, Any]],
         conn.execute("INSERT INTO audit(at,action,entity_id,details) VALUES(?,?,?,?)",
                      (float(timestamp), "shift_checkpoint_cutover", manifest_digest,
                       json.dumps({"manifest_sha256": manifest_digest, "checkpoint_count": len(rows),
-                                  "actor": actor}, sort_keys=True, separators=(",", ":"))))
+                                  "actor": actor, "quarantined_action_count": len(quarantined_keys),
+                                  "quarantined_action_keys": sorted(quarantined_keys)},
+                                 sort_keys=True, separators=(",", ":"))))
         conn.execute("COMMIT")
-        return {"cutover": True, "checkpoint_count": len(rows), "manifest_sha256": manifest_digest}
+        return {"cutover": True, "checkpoint_count": len(rows), "manifest_sha256": manifest_digest,
+                "quarantined_action_count": len(quarantined_keys),
+                "quarantined_action_keys": sorted(quarantined_keys)}
     except Exception:
         if conn.in_transaction:
             conn.execute("ROLLBACK")

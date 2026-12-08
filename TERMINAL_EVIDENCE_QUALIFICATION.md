@@ -12,6 +12,12 @@ does not authenticate a provider, writer, or outcome on its own. Its
 `supported_sources` gate names only the source in the separately reviewed
 receipt. This package enables no production source by default.
 
+The one-time Epic #26 administrative ambiguity disposition is documented in
+[SHIFT_MIGRATION.md](SHIFT_MIGRATION.md#one-time-legacy-ambiguity-quarantine-epic-26-correction).
+It records an unknown terminal outcome and permanent no-replay decision for
+an exact frozen claim. It is separate from terminal-evidence reconciliation
+and does not qualify any terminal source.
+
 ## Contract for a separately reviewed reader
 
 1. A trusted operator first maps one stable action occurrence to one

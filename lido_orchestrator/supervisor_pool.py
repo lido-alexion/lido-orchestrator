@@ -87,6 +87,12 @@ def _authorized_action_scope(conn, actor_id, generation, work_key, *, now, stale
 
 def _expire_action_claim(conn, row, *, now):
     if row["state"] == "active" and row["expires"] <= now:
+        # A frozen administrative quarantine preserves the exact legacy row.
+        # Keep the effective state review-held for callers without changing
+        # its original bytes or enabling renew/release/replay.
+        from . import action_quarantine
+        if action_quarantine.has_record(conn, row["action_key"]):
+            return "needs_review"
         conn.execute("UPDATE supervisor_pool_action_claims SET state='needs_review' WHERE action_key=? AND state='active'",
                      (row["action_key"],))
         conn.execute("INSERT INTO audit(at,action,entity_id,details) VALUES(?,?,?,?)",
