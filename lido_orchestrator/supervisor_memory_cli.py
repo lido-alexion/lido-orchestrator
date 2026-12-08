@@ -215,6 +215,22 @@ def _parser() -> argparse.ArgumentParser:
     revoke.add_argument("--actor", required=True)
     revoke.add_argument("--trusted-local", action="store_true", required=True)
 
+    observe = commands.add_parser("stateless-observation-grant",
+        help="trusted-local reviewed 27-key, seven-project read-only observation grant")
+    observe.add_argument("--identity", required=True)
+    observe.add_argument("--project-by-key", required=True, help="JSON object of exact work keys to project IDs")
+    observe.add_argument("--expires-at", type=float, required=True)
+    observe.add_argument("--review-reference", required=True)
+    observe.add_argument("--reviewed-scope-sha256", required=True,
+                         help="digest of the independently reviewed canonical key-to-project JSON")
+    observe.add_argument("--actor", required=True)
+    observe.add_argument("--trusted-local", action="store_true", required=True)
+    unobserve = commands.add_parser("stateless-observation-revoke",
+        help="trusted-local revocation of the read-only observation grant")
+    unobserve.add_argument("--identity", required=True)
+    unobserve.add_argument("--actor", required=True)
+    unobserve.add_argument("--trusted-local", action="store_true", required=True)
+
     for name in ("stateless-role-grant", "stateless-role-revoke"):
         grant = commands.add_parser(name, help="trusted-local exact role authorization for a neutral identity")
         grant.add_argument("--identity", required=True)
@@ -314,6 +330,20 @@ def _run(args: argparse.Namespace, token: str) -> dict[str, Any]:
             if args.operation == "stateless-revoke":
                 return {"operation": args.operation, "identity": args.identity,
                         "revoked": stateless_shift.revoke(db, args.identity, actor=args.actor, clock=engine.clock)}
+            if args.operation == "stateless-observation-grant":
+                try:
+                    project_by_key = json.loads(args.project_by_key)
+                except json.JSONDecodeError as exc:
+                    raise ValueError("invalid observation scope JSON") from exc
+                stateless_shift.grant_observation(db, args.identity, project_by_key,
+                    actor=args.actor, review_reference=args.review_reference,
+                    reviewed_scope_sha256=args.reviewed_scope_sha256,
+                    expires=args.expires_at, clock=engine.clock)
+                return {"operation": args.operation, "identity": args.identity, "granted": True}
+            if args.operation == "stateless-observation-revoke":
+                return {"operation": args.operation, "identity": args.identity,
+                        "revoked": stateless_shift.revoke_observation(
+                            db, args.identity, actor=args.actor, clock=engine.clock)}
             if args.operation in ("stateless-role-grant", "stateless-role-revoke"):
                 enabled = args.operation == "stateless-role-grant"
                 stateless_shift.set_neutral_role(db, args.identity, args.work_key, args.role,
@@ -489,6 +519,7 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         token = "" if args.operation in ("stateless-provision", "stateless-revoke",
+                                          "stateless-observation-grant", "stateless-observation-revoke",
                                           "stateless-role-grant", "stateless-role-revoke") else _read_token()
         result = _run(args, token)
         _write_result(result)

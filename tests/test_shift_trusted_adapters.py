@@ -1,5 +1,6 @@
 """Synthetic stateless inventory and evidence boundary checks."""
 import copy
+import json
 import sqlite3
 import unittest
 
@@ -82,6 +83,23 @@ class StatelessBridgeTests(unittest.TestCase):
             db.execute("UPDATE control SET value='1' WHERE key='emergency_stop'")
         with self.assertRaises(stateless_shift.ShiftRejected):
             self.report_stateless()
+
+    def test_wal_policy_change_during_stateless_read_rejects_report(self):
+        with sqlite3.connect(self.fixture.db_path) as writer:
+            self.assertEqual("wal", writer.execute("PRAGMA journal_mode=WAL").fetchone()[0])
+        called = False
+        def verify(record):
+            nonlocal called
+            if not called:
+                called = True
+                with sqlite3.connect(self.fixture.db_path, timeout=1) as writer:
+                    writer.execute("UPDATE projects SET policy=? WHERE id='fixture-project'",
+                                   (json.dumps({"read_only": False}),))
+            return self.fixture.verify_work(record)
+        with self.assertRaisesRegex(ValueError, "project policy changed"):
+            self.report_stateless(verify_work_policy=verify)
+        self.assertTrue(called)
+        self.assertFalse(self.fixture.conn.in_transaction)
 
     def test_candidate_source_requires_exact_immutable_artifact_record(self):
         task_id = self.fixture.task_ids[0]

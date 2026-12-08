@@ -28,11 +28,41 @@ supervisor execution.
   still needs the exact owner/delegate or later reviewed stateless grant,
   approval, project policy, stable action claim, and task/attempt/generation
   fence. Unknown or contradictory evidence blocks the affected action.
+- The two-conversation observational pilot uses two separately authenticated
+  supervisor identities and two separately reviewed, trusted-local observation
+  grants. Each grant lists the same exact 27 work keys mapped to seven registered
+  projects, the same independently reviewed canonical map SHA-256, an audit
+  actor and review reference, and an expiry. Granting and
+  revocation use `stateless-observation-grant` and
+  `stateless-observation-revoke` with `--trusted-local`; neither changes the
+  identity's single-project action scope. Each invocation is unbound to one
+  work key, and `ShiftWorkflow.discover_observation` requires that reviewed
+  digest and reads the grant on an idle
+  query-only SQLite connection. It verifies the current Engine project policy
+  and independently authenticated project and work policy for every key. A
+  missing, expired, revoked, wrong-role or partial grant, any policy mismatch,
+  or an incomplete ranking rejects the whole report. A ranked key gives no
+  checkpoint, action-claim, dispatch, QA or release authority. Independently
+  review the exact grant maps and policy provenance before local provisioning;
+  this source candidate provisions none.
+- The observation bridge assembles the report in one query-only snapshot, then
+  ends that transaction and rechecks the invocation, grant map, emergency stop,
+  and bound Engine project policies in a fresh snapshot before returning the
+  report. Disposable WAL tests commit a grant revoke and a project-policy edit
+  from a verifier callback while the first snapshot is open; both reject the
+  entire report. This gives the report a final local read point. A later
+  change can still make it stale, so every action must use its own current
+  authority checks.
 - `neutral_inventory_bridge.bridge_stateless_portfolio` now authenticates an
   exact stateless invocation and requires a query-only SQLite connection,
   complete policy maps and trusted provenance callbacks. Its synthetic tests
   do not establish provider scheduling, live policy completeness or action
   authority. A checkpoint, conversation, label or token cannot create a grant.
+  Focused synthetic tests also exercise the trusted-local grant/revoke CLI,
+  wrong-token and superseded-invocation rejection, and transaction rollback
+  after a synthetic grant-key insert failure. Tokens stay out of test output
+  and public evidence. These tests do not establish a provider pilot or an
+  independently reviewed private policy source.
 - Legacy and stateless action claims use separate tables with an exact-key
   database fence. A legacy claim blocks a matching stateless claim, including
   older keys without a role prefix. The reverse also blocks an older
@@ -151,3 +181,10 @@ evidence, private policy and credential procedures, and separate cutover
 review. Until
 those gates close, this proposal authorizes no
 real provider, scheduler, database, credential or dispatch operation.
+
+The earlier independent source QA at b8f7e0b predates this corrective follow-up.
+Its result does not constitute independent review of the new read-transaction
+boundary or the added regressions. The follow-up passed 488/488 tests in the
+documented local synthetic suite, including the focused WAL and CLI cases;
+that remains local verification only until a reviewer accepts it. No provider
+pilot or private policy-source review occurred.

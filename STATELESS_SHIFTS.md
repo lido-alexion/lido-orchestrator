@@ -47,6 +47,19 @@ supervisor registration is needed for this coordination contract.
   dispatch fencing, worker/task/attempt ownership and result checks remain the
   only execution authority. This slice does not connect the shift contract to
   task dispatch, provider APIs, schedules, or external systems.
+- A separate trusted-local observation grant can map exactly 27 reviewed work
+  keys across seven registered projects for a non-neutral supervisor identity.
+  `stateless-observation-grant` requires an exact JSON key-to-project map,
+  independently reviewed SHA-256 of sorted compact UTF-8 JSON for that map,
+  expiry, review reference, actor label and `--trusted-local`; revocation has
+  its own audited `stateless-observation-revoke` command. The grant is one-time
+  per identity and never adds action scopes or role grants. An unbound bounded
+  invocation can use `ShiftWorkflow.discover_observation` with the same
+  reviewed digest and a query-only
+  connection and independently verified current project and work policies.
+  Any missing, expired or revoked grant, wrong role, incomplete key set, policy
+  mismatch or skipped ranking rejects the entire report. A replacement grant
+  needs a newly reviewed identity.
 
 ## Synthetic API proof
 
