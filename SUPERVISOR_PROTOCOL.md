@@ -84,6 +84,36 @@ claim expiry or a bundle assertion alone is not terminal evidence. No source
 is qualified by this package, and live reconciliation remains on HOLD until
 the exact source and record have been independently reviewed.
 
+For the one-time Epic #26 administrative disposition of the 34 historically
+unresolved claims with no qualifying terminal record, a separately reviewed
+administrator may authorize an **exact legacy ambiguity quarantine**. This
+exception records that the terminal outcome remains unknown and the old action
+is permanently abandoned; it never supplies `completed`, `failed`, or
+`not_started` evidence, releases a claim, or permits replay. It does not change
+the ordinary rule above for any other ambiguous work. The comprehensive Epic
+#32 enhancement remains deferred. Follow the exact protected-manifest and
+rollback procedure in [SHIFT_MIGRATION.md](SHIFT_MIGRATION.md#one-time-legacy-ambiguity-quarantine-epic-26-correction).
+An administrator must independently review the complete original snapshot,
+authorization reference and reason, then record and approve the preview's
+exact manifest SHA-256 outside the manifest. Preview is dry-run; execution
+requires the explicit `--execute` flag and that approved digest, plus a
+current authenticated owner or exact active delegate, exact generation, live
+#19 lease, clear emergency stop, and current exact claim and scope checks for
+every key. A mismatch rejects the whole batch. The original claim and stable
+key remain occupied; only an unchanged snapshot with a matching quarantine
+record can be excluded from the separate 27-key cutover guard. This is no
+cutover, deployment, provider, dispatch, or service authorization.
+
+After any quarantine, do not run a previous-release `action-list`,
+`action-claim`, `action-renew`, or `action-release` command on a quarantined
+expired `active` key. The previous release can change its frozen stored state
+to `needs_review`; that changed original must block cutover and requires fresh
+administrator review. Before code rollback, stop all writers, preserve the
+current SQLite database **with WAL, SHM, and journal sidecars** and all
+post-backup history, and fence older action commands against every
+quarantined key. A restored backup is not permission to erase the disposition
+or replay old work. Keep all existing production and release HOLDs in force.
+
 Takeover does not re-enable recipient bindings. Inactive/orphaned reaping disables them; an explicitly unbound recipient remains disabled after takeover until a trusted-local operator binds it again. SMTP claims are restricted to the configured exact recipient, events owned by that active supervisor generation, and supervisor-notifiable event types. Unscoped tasks and events for another supervisor are not sent. Comment claims require their original exact recipient binding and an active target generation; immediately before SMTP, the adapter rechecks emergency stop, current generation, canonical issue owner, and recipient route for comments, and emergency stop, current generation, and recipient route for worker events. SMTP remains an external side effect and cannot be transactionally coupled with a remote mail server; a stop or lifecycle change after the final local check cannot recall a send already in flight.
 
 No mailbox reader, event listener, or automatic recovery worker is included in the public package. Event routing handles authoritative local events but does not approve or dispatch tasks. The worker association is a label, not proof of worker authentication or execution.

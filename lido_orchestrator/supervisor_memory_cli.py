@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .engine import Engine
-from . import execution_lease, supervisor_memory, supervisor_pool, stateless_shift, terminal_evidence_bundle
+from . import action_quarantine, execution_lease, supervisor_memory, supervisor_pool, stateless_shift, terminal_evidence_bundle
 
 MAX_LEASE_JSON_BYTES = 2_048
 MAX_SUMMARY_FILE_BYTES = supervisor_memory.MAX_SUMMARY_CHARS * 4
@@ -192,6 +192,14 @@ def _parser() -> argparse.ArgumentParser:
     reconcile.add_argument("--bundle-file", required=True)
     reconcile.add_argument("--review-file", required=True)
     reconcile.add_argument("--execute", action="store_true", help="commit the exact reviewed reconciliation")
+    quarantine = commands.add_parser("action-quarantine-legacy",
+        help="preview or execute one administrator-reviewed legacy ambiguity batch")
+    identity(quarantine)
+    quarantine.add_argument("--lease-file", required=True)
+    quarantine.add_argument("--manifest-file", required=True)
+    quarantine.add_argument("--approved-manifest-sha256",
+        help="exact digest from the independently reviewed preview; required with --execute")
+    quarantine.add_argument("--execute", action="store_true")
 
     enroll = commands.add_parser("stateless-provision", help="trusted-local provisioning of one stateless shift identity")
     enroll.add_argument("--identity", required=True)
@@ -269,6 +277,14 @@ def _shift_invocation(path_text: str) -> stateless_shift.Invocation:
 
 
 def _run(args: argparse.Namespace, token: str) -> dict[str, Any]:
+    if args.operation == "action-quarantine-legacy":
+        manifest = action_quarantine.read_manifest(args.manifest_file)
+        if not args.execute:
+            return {"operation": args.operation, **action_quarantine.execute(
+                None, args.supervisor, args.generation, token, lease=None, manifest=manifest)}
+        if (not isinstance(args.approved_manifest_sha256, str)
+                or args.approved_manifest_sha256 != action_quarantine.validate_manifest(manifest)[1]):
+            raise ValueError("approved quarantine manifest digest differs from protected input")
     if args.operation == "action-reconcile-evidence":
         review = terminal_evidence_bundle.read_review(args.review_file)
         original = review["original"]
@@ -364,6 +380,12 @@ def _run(args: argparse.Namespace, token: str) -> dict[str, Any]:
                 supported_sources=frozenset({review["source"]}),
                 clock=engine.clock, stale_seconds=stale)
             return {"operation": args.operation, "execute": True, **result}
+        if args.operation == "action-quarantine-legacy":
+            return {"operation": args.operation, **action_quarantine.execute(
+                db, args.supervisor, args.generation, token, lease=lease,
+                manifest=manifest, execute=True,
+                approved_manifest_sha256=args.approved_manifest_sha256,
+                clock=engine.clock, stale_seconds=stale)}
         if args.operation == "renew":
             renewed = execution_lease.renew(
                 db, lease, token=token, ttl_seconds=args.ttl_seconds, stale_seconds=stale)
