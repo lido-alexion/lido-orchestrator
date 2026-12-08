@@ -36,6 +36,9 @@ clock=...)``. The idle connection must be query-only. The complete catalog is
 discovered from the exact provisioned stateless identity/project scopes, and
 the caller's work policy map must cover that catalog exactly. No legacy owner,
 generation, heartbeat, or execution lease is consulted on this path.
+For the separately reviewed seven-project observation grant, pass
+``observation=True`` and ``project_policies={project_id: evidence}`` instead
+of ``project_policy``. This path returns only a complete 27-key ranking.
 """
 from __future__ import annotations
 
@@ -366,7 +369,10 @@ def bridge_portfolio(
 def bridge_stateless_portfolio(
     conn: sqlite3.Connection, *, invocation: stateless_shift.Invocation, token: str,
     work_policies: Mapping[str, Mapping[str, Any]],
-    project_policy: Mapping[str, Any],
+    project_policy: Mapping[str, Any] | None = None,
+    project_policies: Mapping[str, Mapping[str, Any]] | None = None,
+    observation: bool = False,
+    expected_scope_sha256: str | None = None,
     verify_project_policy: Callable[[Mapping[str, Any]], bool],
     verify_work_policy: Callable[[Mapping[str, Any]], bool],
     clock: Callable[[], float], starvation_seconds: int = 7 * 24 * 60 * 60,
@@ -380,7 +386,13 @@ def bridge_stateless_portfolio(
     """
     if (not isinstance(conn, sqlite3.Connection) or not isinstance(invocation, stateless_shift.Invocation)
             or invocation.role != "supervisor" or type(work_policies) is not dict
-            or type(project_policy) is not dict or not callable(verify_project_policy)
+            or type(observation) is not bool
+            or (observation and (project_policy is not None or type(project_policies) is not dict
+                                 or not isinstance(expected_scope_sha256, str)
+                                 or len(expected_scope_sha256) != 64))
+            or (not observation and (type(project_policy) is not dict or project_policies is not None
+                                     or expected_scope_sha256 is not None))
+            or not callable(verify_project_policy)
             or not callable(verify_work_policy) or not callable(clock)):
         raise ValueError("stateless handle and trusted policy sources are required")
     if conn.in_transaction or conn.execute("PRAGMA query_only").fetchone()[0] != 1:
@@ -389,62 +401,121 @@ def bridge_stateless_portfolio(
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("BEGIN")
-        scope_rows = _rows(conn, "SELECT work_key FROM stateless_shift_scopes WHERE identity_id=? AND project_id=? ORDER BY work_key",
-                           (invocation.identity_id, invocation.project_id))
-        keys = [row["work_key"] for row in scope_rows]
+        if observation:
+            stateless_shift.verify_observation_invocation(conn, invocation, token, clock=clock)
+            scope_rows = _rows(conn, "SELECT work_key,project_id FROM stateless_observation_keys WHERE identity_id=? ORDER BY work_key",
+                               (invocation.identity_id,))
+            project_by_key = {row["work_key"]: row["project_id"] for row in scope_rows}
+            if (len(scope_rows) != 27 or len(project_by_key) != 27
+                    or len(set(project_by_key.values())) != 7):
+                raise ValueError("observation grant is incomplete")
+            stored_scope = _rows(conn, "SELECT scope_sha256 FROM stateless_observation_grants WHERE identity_id=?",
+                                 (invocation.identity_id,))
+            scope_digest = stateless_shift.observation_scope_sha256(project_by_key)
+            if (len(stored_scope) != 1 or stored_scope[0]["scope_sha256"] != scope_digest
+                    or expected_scope_sha256 != scope_digest):
+                raise ValueError("observation grant differs from reviewed portfolio")
+        else:
+            scope_rows = _rows(conn, "SELECT work_key FROM stateless_shift_scopes WHERE identity_id=? AND project_id=? ORDER BY work_key",
+                               (invocation.identity_id, invocation.project_id))
+            project_by_key = {row["work_key"]: invocation.project_id for row in scope_rows}
+        keys = list(project_by_key)
         if not 1 <= len(keys) <= MAX_PORTFOLIO_KEYS or set(keys) != set(work_policies):
             raise ValueError("work policies must exactly cover the provisioned stateless scope")
-        for key in keys:
-            stateless_shift.verify_invocation(conn, invocation.identity_id, token, invocation, key, clock=clock)
+        if not observation:
+            for key in keys:
+                stateless_shift.verify_invocation(conn, invocation.identity_id, token, invocation, key, clock=clock)
         control = _rows(conn, "SELECT value FROM control WHERE key='emergency_stop'")
         if len(control) != 1 or control[0]["value"] != "0":
             raise PermissionError("emergency stop is enabled or unavailable")
-        projects = _rows(conn, "SELECT policy FROM projects WHERE id=?", (invocation.project_id,))
-        if len(projects) != 1 or not isinstance(projects[0]["policy"], str):
-            raise ValueError("authoritative project policy is unavailable")
-        raw_policy = projects[0]["policy"]
-        try:
-            engine_policy = json.loads(raw_policy)
-        except (TypeError, ValueError) as exc:
-            raise ValueError("authoritative project policy is malformed") from exc
-        if not isinstance(engine_policy, dict) or type(engine_policy.get("read_only")) is not bool:
-            raise ValueError("authoritative project policy lacks read_only")
-        safe_project = _plain_policy_json(project_policy)
-        if (safe_project.get("project_id") != invocation.project_id
-                or safe_project.get("engine_policy_sha256") != hashlib.sha256(raw_policy.encode()).hexdigest()
-                or verify_project_policy(copy.deepcopy(safe_project)) is not True):
-            raise ValueError("trusted project policy evidence is unavailable")
+        supplied_projects = project_policies if observation else {invocation.project_id: project_policy}
+        if set(supplied_projects) != set(project_by_key.values()):
+            raise ValueError("project policies must exactly cover the observation scope")
+        safe_projects = {}
+        engine_policies = {}
+        for project_id in sorted(set(project_by_key.values())):
+            projects = _rows(conn, "SELECT policy FROM projects WHERE id=?", (project_id,))
+            if len(projects) != 1 or not isinstance(projects[0]["policy"], str):
+                raise ValueError("authoritative project policy is unavailable")
+            raw_policy = projects[0]["policy"]
+            try:
+                engine_policy = json.loads(raw_policy)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("authoritative project policy is malformed") from exc
+            if not isinstance(engine_policy, dict) or type(engine_policy.get("read_only")) is not bool:
+                raise ValueError("authoritative project policy lacks read_only")
+            safe_project = _plain_policy_json(supplied_projects[project_id])
+            if (safe_project.get("project_id") != project_id
+                    or safe_project.get("engine_policy_sha256") != hashlib.sha256(raw_policy.encode()).hexdigest()
+                    or verify_project_policy(copy.deepcopy(safe_project)) is not True):
+                raise ValueError("trusted project policy evidence is unavailable")
+            safe_projects[project_id] = safe_project
+            engine_policies[project_id] = engine_policy
         records = []
         ready_candidates = 0
         for key in keys:
+            project_id = project_by_key[key]
             work = _plain_policy_json(work_policies[key])
             source = {field: copy.deepcopy(work.get(field)) for field in _WORK_FIELDS}
-            if (source["work_key"] != key or source["project_id"] != invocation.project_id
+            if (source["work_key"] != key or source["project_id"] != project_id
+                    or (observation and (source["policy_id"] != safe_projects[project_id].get("policy_id")
+                                         or source["policy_sha256"] != safe_projects[project_id].get("sha256")))
                     or verify_work_policy(copy.deepcopy(source)) is not True):
                 raise ValueError("trusted work policy evidence is unavailable")
             rows = _candidate_rows(conn, key)
-            blockers = _stateless_candidate_blockers(rows, invocation.project_id,
-                now=float(clock()), project_read_only=engine_policy["read_only"])
+            blockers = _stateless_candidate_blockers(rows, project_id,
+                now=float(clock()), project_read_only=engine_policies[project_id]["read_only"])
             if not blockers:
                 ready_candidates += 1
             prior = source["blockers"]
             source["blockers"] = list(prior) + blockers if isinstance(prior, (list, tuple)) else blockers if prior is None else prior
             records.append(source)
         expected = {row["work_key"]: row for row in records}
-        report = inventory_portfolio(keys, records, {invocation.project_id: safe_project},
-            policy_verifier=lambda policy: policy == safe_project,
+        report = inventory_portfolio(keys, records, safe_projects,
+            policy_verifier=lambda policy: policy == safe_projects.get(policy.get("project_id")),
             record_verifier=lambda record, _policy: record == expected.get(record.get("work_key")),
             starvation_seconds=starvation_seconds)
-        for key in keys:
-            stateless_shift.verify_invocation(conn, invocation.identity_id, token, invocation, key, clock=clock)
+        if observation and (report["coverage"]["ranked_keys"] != 27
+                            or report["coverage"]["skipped_keys"] != 0):
+            raise ValueError("observation portfolio ranking is incomplete")
+        # A verifier can allow a WAL writer to commit while the inventory
+        # transaction still sees its original snapshot. End that snapshot
+        # before final authorization and Engine policy checks. No report
+        # escapes until all checks in the fresh snapshot succeed.
+        conn.execute("ROLLBACK")
+        conn.execute("BEGIN")
+        if observation:
+            stateless_shift.verify_observation_invocation(conn, invocation, token, clock=clock)
+            fresh_scope = _rows(conn, "SELECT work_key,project_id FROM stateless_observation_keys WHERE identity_id=? ORDER BY work_key",
+                                (invocation.identity_id,))
+            if {row["work_key"]: row["project_id"] for row in fresh_scope} != project_by_key or len(fresh_scope) != len(keys):
+                raise ValueError("observation grant changed during inventory read")
+            fresh_grant = _rows(conn, "SELECT scope_sha256 FROM stateless_observation_grants WHERE identity_id=?",
+                                (invocation.identity_id,))
+            if len(fresh_grant) != 1 or fresh_grant[0]["scope_sha256"] != scope_digest:
+                raise ValueError("observation grant changed during inventory read")
+        else:
+            fresh_scope = _rows(conn, "SELECT work_key FROM stateless_shift_scopes WHERE identity_id=? AND project_id=? ORDER BY work_key",
+                                (invocation.identity_id, invocation.project_id))
+            if [row["work_key"] for row in fresh_scope] != keys:
+                raise ValueError("stateless scope changed during inventory read")
+            for key in keys:
+                stateless_shift.verify_invocation(conn, invocation.identity_id, token, invocation, key, clock=clock)
+        for project_id in safe_projects:
+            current = _rows(conn, "SELECT policy FROM projects WHERE id=?", (project_id,))
+            if (len(current) != 1 or not isinstance(current[0]["policy"], str)
+                    or hashlib.sha256(current[0]["policy"].encode()).hexdigest()
+                    != safe_projects[project_id]["engine_policy_sha256"]):
+                raise ValueError("project policy changed during inventory read")
         return {"report": report,
-                "summary": summarize_portfolio(report, project_by_key={key: invocation.project_id for key in keys}),
-                "provenance": {"registry": "stateless_shift_scopes", "project_policy": "projects.policy+bound_policy_evidence",
+                "summary": summarize_portfolio(report, project_by_key=project_by_key),
+                "provenance": {"registry": "stateless_observation_keys" if observation else "stateless_shift_scopes", "project_policy": "projects.policy+bound_policy_evidence",
                                "readiness": "tasks+submission_attestations+workflows+dispatch_intents+control",
                                "selection": "work_policy_evidence+neutral_ranking", "execution_id": invocation.execution_id,
-                               "fencing_token": invocation.fencing_token},
+                               "fencing_token": invocation.fencing_token,
+                               **({"scope_sha256": scope_digest} if observation else {})},
                 "metrics": {"discovered_keys": len(keys), "authorized_keys": len(keys),
-                            "project_policies_bound": 1, "work_policies_verified": len(keys),
+                            "project_policies_bound": len(safe_projects), "work_policies_verified": len(keys),
                             "ready_candidates": ready_candidates, "ranked_keys": report["coverage"]["ranked_keys"],
                             "blocked_or_skipped_keys": report["coverage"]["skipped_keys"],
                             "starvation_risk_keys": len(report["coverage"]["starvation_risk_keys"])}}

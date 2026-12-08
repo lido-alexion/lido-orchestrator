@@ -15,6 +15,7 @@ from dataclasses import dataclass
 import hashlib
 import hmac
 import json
+import math
 import re
 import secrets
 import sqlite3
@@ -63,6 +64,31 @@ def initialize(conn: sqlite3.Connection) -> None:
       identity_id TEXT NOT NULL REFERENCES stateless_shift_identities(identity_id),
       project_id TEXT NOT NULL REFERENCES projects(id), work_key TEXT NOT NULL,
       PRIMARY KEY(identity_id,project_id,work_key));
+    CREATE TABLE IF NOT EXISTS stateless_observation_grants(
+      identity_id TEXT PRIMARY KEY REFERENCES stateless_shift_identities(identity_id),
+      review_reference TEXT NOT NULL, scope_sha256 TEXT NOT NULL, actor TEXT NOT NULL,
+      created REAL NOT NULL, expires REAL NOT NULL, revoked REAL);
+    CREATE TABLE IF NOT EXISTS stateless_observation_keys(
+      identity_id TEXT NOT NULL REFERENCES stateless_observation_grants(identity_id),
+      work_key TEXT NOT NULL, project_id TEXT NOT NULL REFERENCES projects(id),
+      PRIMARY KEY(identity_id,work_key));
+    CREATE TRIGGER IF NOT EXISTS stateless_observation_keys_no_update
+      BEFORE UPDATE ON stateless_observation_keys BEGIN
+        SELECT RAISE(ABORT,'observation scope is immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS stateless_observation_keys_no_delete
+      BEFORE DELETE ON stateless_observation_keys BEGIN
+        SELECT RAISE(ABORT,'observation scope is immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS stateless_observation_grant_no_delete
+      BEFORE DELETE ON stateless_observation_grants BEGIN
+        SELECT RAISE(ABORT,'observation grant is immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS stateless_observation_grant_no_edit
+      BEFORE UPDATE OF identity_id,review_reference,scope_sha256,actor,created,expires
+      ON stateless_observation_grants BEGIN
+        SELECT RAISE(ABORT,'observation grant is immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS stateless_observation_grant_revoke_once
+      BEFORE UPDATE OF revoked ON stateless_observation_grants
+      WHEN OLD.revoked IS NOT NULL OR NEW.revoked IS NULL BEGIN
+        SELECT RAISE(ABORT,'observation revocation is terminal'); END;
     CREATE TABLE IF NOT EXISTS stateless_shift_heads(
       identity_id TEXT PRIMARY KEY REFERENCES stateless_shift_identities(identity_id),
       fencing_token INTEGER NOT NULL DEFAULT 0, execution_id TEXT, lease_until REAL);
@@ -274,6 +300,101 @@ def revoke(conn: sqlite3.Connection, identity_id: str, *, actor: str, now: float
     except Exception:
         if conn.in_transaction: conn.execute("ROLLBACK")
         raise
+
+
+def grant_observation(conn: sqlite3.Connection, identity_id: str,
+                      project_by_key: dict[str, str], *, actor: str,
+                      review_reference: str, reviewed_scope_sha256: str, expires: float,
+                      now: float | None = None,
+                      clock: Callable[[], float] | None = None) -> None:
+    """Trusted-local, separately reviewed read-only portfolio grant.
+
+    The grant is terminal on revocation; a replacement needs a new identity.
+    It never adds a stateless scope or role grant.
+    """
+    if (type(project_by_key) is not dict or len(project_by_key) != 27
+            or any(not isinstance(key, str) or not isinstance(project, str)
+                   or not key.startswith(f"work:{project}:")
+                   or len(key) <= len(f"work:{project}:") or len(key) > 512
+                   or not project for key, project in project_by_key.items())
+            or len(set(project_by_key.values())) != 7
+            or not isinstance(actor, str) or not actor.strip() or len(actor) > 200
+            or not isinstance(review_reference, str) or not review_reference.strip()
+            or len(review_reference) > 200
+            or not isinstance(reviewed_scope_sha256, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", reviewed_scope_sha256)
+            or type(expires) not in (int, float)):
+        raise ShiftRejected("observation grant contract rejected")
+    scope_digest = observation_scope_sha256(project_by_key)
+    if not hmac.compare_digest(scope_digest, reviewed_scope_sha256):
+        raise ShiftRejected("observation scope differs from independently reviewed digest")
+    _validate_clock_args(now, clock)
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        timestamp = _sample_time(now, clock)
+        if not time_is_future(expires, timestamp):
+            raise ShiftRejected("observation grant expiry rejected")
+        identity = conn.execute("SELECT project_id,role,neutral,revoked FROM stateless_shift_identities WHERE identity_id=?",
+                                (identity_id,)).fetchone()
+        if (identity is None or identity[1] != "supervisor" or identity[2] != 0
+                or identity[3] is not None or identity[0] not in set(project_by_key.values())):
+            raise ShiftRejected("observation identity role or project rejected")
+        if conn.execute("SELECT 1 FROM stateless_observation_grants WHERE identity_id=?", (identity_id,)).fetchone():
+            raise ShiftRejected("observation grant already exists")
+        registered = {row[0] for row in conn.execute("SELECT id FROM projects")}
+        if not set(project_by_key.values()) <= registered:
+            raise ShiftRejected("observation project is not registered")
+        if any([candidate for candidate in registered if key.startswith(f"work:{candidate}:")]
+               != [project] for key, project in project_by_key.items()):
+            raise ShiftRejected("observation work key has ambiguous project binding")
+        conn.execute("INSERT INTO stateless_observation_grants VALUES(?,?,?,?,?,?,NULL)",
+                     (identity_id, review_reference, scope_digest, actor, timestamp, expires))
+        conn.executemany("INSERT INTO stateless_observation_keys VALUES(?,?,?)",
+                         ((identity_id, key, project) for key, project in sorted(project_by_key.items())))
+        _audit(conn, timestamp, "stateless_observation_granted", identity_id,
+               {"actor": actor, "review_reference": review_reference, "scope_sha256": scope_digest,
+                "project_by_key": dict(sorted(project_by_key.items())), "expires": expires})
+        if not time_is_future(expires, _sample_time(now, clock)):
+            raise ShiftRejected("observation grant expired before commit")
+        conn.execute("COMMIT")
+    except Exception:
+        if conn.in_transaction: conn.execute("ROLLBACK")
+        raise
+
+
+def revoke_observation(conn: sqlite3.Connection, identity_id: str, *, actor: str,
+                       now: float | None = None,
+                       clock: Callable[[], float] | None = None) -> bool:
+    """Trusted-local revocation of observation only; action scope is unchanged."""
+    if not isinstance(actor, str) or not actor.strip() or len(actor) > 200:
+        raise ShiftRejected("observation revocation actor required")
+    _validate_clock_args(now, clock)
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        timestamp = _sample_time(now, clock)
+        row = conn.execute("SELECT revoked FROM stateless_observation_grants WHERE identity_id=?",
+                           (identity_id,)).fetchone()
+        if row is None:
+            raise ShiftRejected("observation grant absent")
+        if row[0] is None:
+            conn.execute("UPDATE stateless_observation_grants SET revoked=? WHERE identity_id=? AND revoked IS NULL",
+                         (timestamp, identity_id))
+            _audit(conn, timestamp, "stateless_observation_revoked", identity_id, {"actor": actor})
+        conn.execute("COMMIT")
+        return row[0] is None
+    except Exception:
+        if conn.in_transaction: conn.execute("ROLLBACK")
+        raise
+
+
+def time_is_future(value: float, now: float) -> bool:
+    return math.isfinite(value) and value > now
+
+
+def observation_scope_sha256(project_by_key: dict[str, str]) -> str:
+    """Canonical digest of the exact reviewed key-to-project map."""
+    return hashlib.sha256(json.dumps(project_by_key, sort_keys=True,
+                                     separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
 
 
 def begin(conn: sqlite3.Connection, identity_id: str, token: str, *,
@@ -620,6 +741,29 @@ def verify_invocation(conn: sqlite3.Connection, identity_id: str, token: str,
     if not isinstance(invocation, Invocation) or not isinstance(work_key, str):
         raise ShiftRejected("invalid stateless invocation or work key")
     _authorize(conn, identity_id, token, invocation, work_key, _sample_time(None, clock))
+
+
+def verify_observation_invocation(conn: sqlite3.Connection, invocation: Invocation,
+                                  token: str, *, clock: Callable[[], float]) -> None:
+    """Authenticate an unbound supervisor run for read-only observation only."""
+    if not conn.in_transaction or not isinstance(invocation, Invocation) or not callable(clock):
+        raise ShiftRejected("observation invocation requires a transaction and handle")
+    timestamp = _sample_time(None, clock)
+    identity = _identity(conn, invocation.identity_id, token)
+    _stop_check(conn)
+    if (identity["role"] != "supervisor" or identity["neutral"]
+            or invocation.role != "supervisor" or invocation.project_id != identity["project_id"]):
+        raise ShiftRejected("observation requires a supervisor identity")
+    _assert_fence(conn, invocation, timestamp, None)
+    run = conn.execute("SELECT work_key FROM stateless_shift_runs WHERE execution_id=?",
+                       (invocation.execution_id,)).fetchone()
+    if run is None or run[0] is not None:
+        raise ShiftRejected("observation requires an unbound invocation")
+    grant = conn.execute("SELECT created,expires,revoked FROM stateless_observation_grants WHERE identity_id=?",
+                         (invocation.identity_id,)).fetchone()
+    if (grant is None or grant[2] is not None or not time_is_future(grant[1], timestamp)
+            or grant[0] > timestamp):
+        raise ShiftRejected("observation grant absent, revoked or expired")
 
 
 def _recheck(conn, identity_id, token, invocation, work_key, now):

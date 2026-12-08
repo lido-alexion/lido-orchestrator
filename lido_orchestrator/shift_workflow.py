@@ -20,7 +20,7 @@ from .shift_role_policy import (CandidateProvenance, GateDenied, ShiftRolePolicy
 class ShiftHandle:
     invocation: stateless_shift.Invocation
     token: str
-    work_key: str
+    work_key: str | None
 
 
 class ShiftWorkflow:
@@ -66,6 +66,13 @@ class ShiftWorkflow:
                                     role=role,
                                     clock=self.clock)
         return ShiftHandle(run, token, work_key)
+
+    def begin_observation(self, identity: str, token: str, *,
+                          lease_seconds: int = 300, budget_seconds: int = 300) -> ShiftHandle:
+        """Start an unbound supervisor invocation for a reviewed portfolio read."""
+        run = stateless_shift.begin(self.db, identity, token, lease_seconds=lease_seconds,
+                                    budget_seconds=budget_seconds, clock=self.clock)
+        return ShiftHandle(run, token, None)
 
     def attach(self, invocation: stateless_shift.Invocation, token: str, work_key: str) -> ShiftHandle:
         """Attach an existing exact invocation; the handle is verified on use."""
@@ -121,6 +128,22 @@ class ShiftWorkflow:
             token=handle.token, work_policies=work_policies, project_policy=project_policy,
             verify_project_policy=verify_project_policy, verify_work_policy=verify_work_policy,
             clock=self.clock)
+
+    def discover_observation(self, read_only_db: sqlite3.Connection, handle: ShiftHandle, *,
+                             work_policies: Mapping[str, Mapping[str, Any]],
+                             project_policies: Mapping[str, Mapping[str, Any]],
+                             expected_scope_sha256: str,
+                             verify_project_policy: Callable[[Mapping[str, Any]], bool],
+                             verify_work_policy: Callable[[Mapping[str, Any]], bool]):
+        """Read only the exact cross-project observation grant, with no action scope."""
+        from .neutral_inventory_bridge import bridge_stateless_portfolio
+        if not isinstance(handle, ShiftHandle) or handle.work_key is not None:
+            raise GateDenied("unbound observation handle required")
+        return bridge_stateless_portfolio(read_only_db, invocation=handle.invocation,
+            token=handle.token, work_policies=work_policies, project_policies=project_policies,
+            observation=True, expected_scope_sha256=expected_scope_sha256,
+            verify_project_policy=verify_project_policy,
+            verify_work_policy=verify_work_policy, clock=self.clock)
 
     def release_advisory(self, handle: ShiftHandle, capture_id: str):
         """Read a sanitized release capture; no capture grants activation authority."""
