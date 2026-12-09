@@ -215,6 +215,14 @@ def initialize(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE stateless_shift_runs ADD COLUMN work_key TEXT")
     if "role_epoch" not in run_columns:
         conn.execute("ALTER TABLE stateless_shift_runs ADD COLUMN role_epoch INTEGER")
+    if "purpose" not in run_columns:
+        # Old unbound runs cannot be distinguished from observation runs.
+        # Leave every existing run unknown so neither lane can reuse it.
+        conn.execute("ALTER TABLE stateless_shift_runs ADD COLUMN purpose TEXT "
+                     "CHECK(purpose IN ('execution','observation'))")
+    conn.execute("""CREATE TRIGGER IF NOT EXISTS stateless_shift_run_purpose_immutable
+        BEFORE UPDATE OF purpose ON stateless_shift_runs BEGIN
+          SELECT RAISE(ABORT,'invocation purpose is immutable'); END""")
     # The role-epoch backfill opens an implicit transaction on ordinary SQLite
     # connections. Leave initialization idle for the next fenced operation.
     if conn.in_transaction:
@@ -400,11 +408,14 @@ def observation_scope_sha256(project_by_key: dict[str, str]) -> str:
 def begin(conn: sqlite3.Connection, identity_id: str, token: str, *,
           lease_seconds: int = 300, budget_seconds: int = 300,
           work_key: str | None = None, role: str | None = None,
+          purpose: str = "execution",
           now: float | None = None, clock: Callable[[], float] | None = None) -> Invocation:
     """Authenticate a scheduled invocation and create a fresh durable fence."""
     _validate_clock_args(now, clock)
     if type(lease_seconds) is not int or not 1 <= lease_seconds <= 3600:
         raise ShiftRejected("invocation lease bound rejected")
+    if type(purpose) is not str or purpose not in ("execution", "observation"):
+        raise ShiftRejected("invocation purpose rejected")
     conn.execute("BEGIN IMMEDIATE")
     try:
         timestamp = _sample_time(now, clock)
@@ -417,6 +428,9 @@ def begin(conn: sqlite3.Connection, identity_id: str, token: str, *,
             role_epoch = _role_grant(conn, identity_id, identity["project_id"], work_key, role)
         elif role is not None and role != identity["role"]:
             raise ShiftRejected("identity role mismatch")
+        if purpose == "observation" and (work_key is not None or identity["neutral"]
+                                         or effective_role != "supervisor"):
+            raise ShiftRejected("observation requires an unbound supervisor invocation")
         if work_key is not None and conn.execute(
                 "SELECT 1 FROM stateless_shift_scopes WHERE identity_id=? AND project_id=? AND work_key=?",
                 (identity_id, identity["project_id"], work_key)).fetchone() is None:
@@ -434,15 +448,15 @@ def begin(conn: sqlite3.Connection, identity_id: str, token: str, *,
         fence, execution_id = head[0] + 1, str(uuid.uuid4())
         lease_until, budget_until = timestamp + lease_seconds, timestamp + budget_seconds
         conn.execute("INSERT INTO stateless_shift_runs"
-                     "(execution_id,identity_id,fencing_token,state,started,lease_until,budget_until,ended,effective_role,work_key,role_epoch) "
-                     "VALUES(?,?,?,'active',?,?,?,NULL,?,?,?)",
+                     "(execution_id,identity_id,fencing_token,state,started,lease_until,budget_until,ended,effective_role,work_key,role_epoch,purpose) "
+                     "VALUES(?,?,?,'active',?,?,?,NULL,?,?,?,?)",
                      (execution_id, identity_id, fence, timestamp, lease_until, budget_until,
-                      effective_role, work_key, role_epoch))
+                      effective_role, work_key, role_epoch, purpose))
         conn.execute("UPDATE stateless_shift_heads SET fencing_token=?,execution_id=?,lease_until=? WHERE identity_id=?",
                      (fence, execution_id, lease_until, identity_id))
         _audit(conn, timestamp, "stateless_shift_invocation_started", execution_id,
                {"identity": identity_id, "role": effective_role, "fencing_token": fence,
-                "lease_until": lease_until, "budget_until": budget_until})
+                "lease_until": lease_until, "budget_until": budget_until, "purpose": purpose})
         committed_at = _sample_time(now, clock)
         _identity(conn, identity_id, token)
         _stop_check(conn)
@@ -715,6 +729,7 @@ def _authorize(conn, identity_id, token, invocation, work_key, now):
             (not identity["neutral"] and invocation.role != identity["role"])
             or invocation.project_id != identity["project_id"]):
         raise ShiftRejected("invocation identity mismatch")
+    _require_purpose(conn, invocation, "execution")
     if identity["neutral"]:
         role_epoch = _role_grant(conn, identity_id, identity["project_id"], work_key, invocation.role)
         epoch_row = conn.execute("SELECT role_epoch FROM stateless_shift_runs WHERE execution_id=?",
@@ -755,6 +770,7 @@ def verify_observation_invocation(conn: sqlite3.Connection, invocation: Invocati
             or invocation.role != "supervisor" or invocation.project_id != identity["project_id"]):
         raise ShiftRejected("observation requires a supervisor identity")
     _assert_fence(conn, invocation, timestamp, None)
+    _require_purpose(conn, invocation, "observation")
     run = conn.execute("SELECT work_key FROM stateless_shift_runs WHERE execution_id=?",
                        (invocation.execution_id,)).fetchone()
     if run is None or run[0] is not None:
@@ -768,6 +784,7 @@ def verify_observation_invocation(conn: sqlite3.Connection, invocation: Invocati
 
 def _recheck(conn, identity_id, token, invocation, work_key, now):
     identity = _identity(conn, identity_id, token); _stop_check(conn)
+    _require_purpose(conn, invocation, "execution")
     if identity["neutral"]:
         role_epoch = _role_grant(conn, identity_id, invocation.project_id, work_key, invocation.role)
         epoch_row = conn.execute("SELECT role_epoch FROM stateless_shift_runs WHERE execution_id=?",
@@ -791,6 +808,13 @@ def _assert_fence(conn, invocation, now, work_key=None):
             or (run[3] is not None and invocation.role != run[3])
             or (run[4] is not None and run[4] != work_key)):
         raise ShiftRejected("stateless invocation fence expired or superseded")
+
+
+def _require_purpose(conn, invocation, expected):
+    row = conn.execute("SELECT purpose FROM stateless_shift_runs WHERE execution_id=? AND identity_id=?",
+                       (invocation.execution_id, invocation.identity_id)).fetchone()
+    if row is None or row[0] != expected:
+        raise ShiftRejected("invocation purpose does not authorize this operation")
 
 
 def _role_grant(conn, identity_id, project_id, work_key, role):

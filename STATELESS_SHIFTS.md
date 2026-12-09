@@ -22,6 +22,13 @@ supervisor registration is needed for this coordination contract.
   checked inside every checkpoint or claim transaction. A newer invocation,
   expiry, emergency stop, revoked identity, or invalid token rejects the old
   handle. There is no silent renewal.
+  The durable run also records an immutable purpose. Ordinary invocations
+  default to `execution`; `ShiftWorkflow.begin_observation` records
+  `observation` for an unbound supervisor run. Checkpoint reads and writes,
+  action claims and releases, and gate write adapters require execution
+  purpose even when the requested key is in the identity's ordinary scope.
+  Observation discovery requires observation purpose. Existing runs without
+  a recorded purpose are rejected by both paths until a fresh invocation.
   The current candidate has no early invocation-release command, so a retry
   for that identity is rejected until its bounded lease expires.
 - A shared checkpoint is factual handoff data, bounded and revisioned with
@@ -57,8 +64,17 @@ supervisor registration is needed for this coordination contract.
   invocation can use `ShiftWorkflow.discover_observation` with the same
   reviewed digest and a query-only
   connection and independently verified current project and work policies.
-  Any missing, expired or revoked grant, wrong role, incomplete key set, policy
-  mismatch or skipped ranking rejects the entire report. A replacement grant
+  Verified, eligible, shareable policy records are ranked for observation even
+  when task attestations or execution readiness are absent. Each ranked row
+  carries sanitized `execution_blockers`, explicit `execution_unknowns`, and
+  `execution_authorized: false`; `missing_evidence` remains an unknown, never
+  a readiness pass. This observation-only ranking does not relax any action
+  check. An execution `confidentiality_restricted` blocker may be shown on a
+  ranked, shareable record; a classification denied by observation policy
+  still rejects the complete report. Any missing, expired or revoked grant,
+  wrong role, incomplete key set,
+  unverified or denied policy, policy mismatch, invalid ranking metadata, or
+  skipped ranking rejects the entire report. A replacement grant
   needs a newly reviewed identity.
 
 ## Synthetic API proof

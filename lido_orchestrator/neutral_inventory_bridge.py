@@ -465,16 +465,16 @@ def bridge_stateless_portfolio(
             rows = _candidate_rows(conn, key)
             blockers = _stateless_candidate_blockers(rows, project_id,
                 now=float(clock()), project_read_only=engine_policies[project_id]["read_only"])
-            if not blockers:
-                ready_candidates += 1
             prior = source["blockers"]
             source["blockers"] = list(prior) + blockers if isinstance(prior, (list, tuple)) else blockers if prior is None else prior
+            if not blockers and (not observation or not source["blockers"]):
+                ready_candidates += 1
             records.append(source)
         expected = {row["work_key"]: row for row in records}
         report = inventory_portfolio(keys, records, safe_projects,
             policy_verifier=lambda policy: policy == safe_projects.get(policy.get("project_id")),
             record_verifier=lambda record, _policy: record == expected.get(record.get("work_key")),
-            starvation_seconds=starvation_seconds)
+            starvation_seconds=starvation_seconds, observation_only=observation)
         if observation and (report["coverage"]["ranked_keys"] != 27
                             or report["coverage"]["skipped_keys"] != 0):
             raise ValueError("observation portfolio ranking is incomplete")
@@ -517,7 +517,9 @@ def bridge_stateless_portfolio(
                 "metrics": {"discovered_keys": len(keys), "authorized_keys": len(keys),
                             "project_policies_bound": len(safe_projects), "work_policies_verified": len(keys),
                             "ready_candidates": ready_candidates, "ranked_keys": report["coverage"]["ranked_keys"],
-                            "blocked_or_skipped_keys": report["coverage"]["skipped_keys"],
+                            "blocked_or_skipped_keys": report["coverage"]["skipped_keys"] +
+                                (sum(bool(row["execution_blockers"]) for row in report["ranked"])
+                                 if observation else 0),
                             "starvation_risk_keys": len(report["coverage"]["starvation_risk_keys"])}}
     except sqlite3.Error as exc:
         raise ValueError("stateless registry schema or read is unavailable") from exc
