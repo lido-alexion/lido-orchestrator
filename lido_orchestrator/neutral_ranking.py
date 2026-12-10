@@ -76,16 +76,20 @@ def rank_inventory(
     records: Iterable[Mapping[str, Any]],
     *,
     starvation_seconds: int = DEFAULT_STARVATION_SECONDS,
+    observation_only: bool = False,
 ) -> dict[str, Any]:
     """Return deterministic ranked/skipped inventory for the complete key set.
 
     Each record requires `work_key`, `eligible`, `phase`, `priority`,
     `readiness`, `impact`, and `wait_seconds`. `blockers` is an optional
-    sequence of machine-readable reasons; any blocker causes a skip. A blocked
-    item with no explicit blocker receives `not_ready`. Missing or duplicate
-    metadata fails closed into a skip entry. The function does not inspect or
-    return attribution, identity, or free-form content fields.
+    sequence of machine-readable reasons; any blocker normally causes a skip.
+    The explicit observation-only lane ranks blocked records with sanitized
+    blocker and unknown fields and fixed-false execution authority. Missing or
+    duplicate metadata fails closed into a skip entry. The function does not
+    inspect or return attribution, identity, or free-form content fields.
     """
+    if type(observation_only) is not bool:
+        raise ValueError("observation_only must be a boolean")
     if type(starvation_seconds) is not int or starvation_seconds < 0:
         raise ValueError("starvation_seconds must be a non-negative integer")
 
@@ -129,7 +133,7 @@ def rank_inventory(
         except ValueError:
             skipped.append({"work_key": key, "skip_reason": "invalid_blocker_metadata"})
             continue
-        if blockers:
+        if blockers and not observation_only:
             skipped.append({"work_key": key, "skip_reason": "blocked", "blockers": list(blockers)})
             try:
                 if _wait(record.get("wait_seconds")) >= starvation_seconds:
@@ -146,7 +150,7 @@ def rank_inventory(
             skipped.append({"work_key": key, "skip_reason": "invalid_ranking_metadata"})
             continue
 
-        ranked.append({
+        item = {
             "work_key": key,
             "phase": phase,
             "priority": priority,
@@ -158,7 +162,16 @@ def rank_inventory(
                 f"phase={phase}; priority={priority}; readiness={readiness}; "
                 f"impact={impact}; wait_seconds={wait_seconds}"
             ),
-        })
+        }
+        if observation_only:
+            # Ranking is a sanitized observation, including work whose task
+            # evidence is absent. These fields never supply execution authority.
+            item.update({
+                "execution_blockers": list(blockers),
+                "execution_unknowns": ["missing_evidence"] if "missing_evidence" in blockers else [],
+                "execution_authorized": False,
+            })
+        ranked.append(item)
 
     ranked.sort(key=lambda item: (
         _PHASE_RANK[item["phase"]], -item["priority"], -item["readiness"],

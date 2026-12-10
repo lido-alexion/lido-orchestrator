@@ -97,6 +97,7 @@ def inventory_portfolio(
     policy_verifier: Callable[[Mapping[str, Any]], bool],
     record_verifier: Callable[[Mapping[str, Any], Mapping[str, Any]], bool],
     starvation_seconds: int = 7 * 24 * 60 * 60,
+    observation_only: bool = False,
 ) -> dict[str, Any]:
     """Build a complete supplied-key neutral inventory and deterministic ranking.
 
@@ -114,7 +115,9 @@ def inventory_portfolio(
 
     Policy and record failures are skipped per key so the coverage report
     still accounts for every supplied key. A missing record, duplicate record, or
-    invalid ranking metadata is also fail-closed by the ranking layer.
+    invalid ranking metadata is also fail-closed by the ranking layer. Only an
+    explicit observation-only call ranks verified records with execution
+    blockers; policy and source verification rules are identical.
     `policy_verifier` must authenticate policy provenance using the caller's
     trusted source. `record_verifier` receives only the candidate's key,
     project/policy binding, classification, eligibility, ranking fields,
@@ -240,6 +243,7 @@ def inventory_portfolio(
     ranked_result = rank_inventory(
         [item["work_key"] for item in sanitized], sanitized,
         starvation_seconds=starvation_seconds,
+        observation_only=observation_only,
     )
     skipped = pre_skipped + ranked_result["skipped"]
     skipped.sort(key=lambda item: (item["work_key"], item["skip_reason"]))

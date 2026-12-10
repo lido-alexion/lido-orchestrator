@@ -71,7 +71,8 @@ class ShiftWorkflow:
                           lease_seconds: int = 300, budget_seconds: int = 300) -> ShiftHandle:
         """Start an unbound supervisor invocation for a reviewed portfolio read."""
         run = stateless_shift.begin(self.db, identity, token, lease_seconds=lease_seconds,
-                                    budget_seconds=budget_seconds, clock=self.clock)
+                                    budget_seconds=budget_seconds, purpose="observation",
+                                    clock=self.clock)
         return ShiftHandle(run, token, None)
 
     def attach(self, invocation: stateless_shift.Invocation, token: str, work_key: str) -> ShiftHandle:
