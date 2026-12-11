@@ -13,7 +13,7 @@ import re
 from urllib.parse import unquote, urlsplit
 from pathlib import Path
 from typing import Any, Protocol
-from . import action_quarantine, execution_lease, process_observation, resource_cleanup, supervisor_memory, supervisor_operations, supervisor_pool, stateless_shift
+from . import action_quarantine, execution_lease, process_observation, resource_cleanup, supervisor_memory, supervisor_operations, supervisor_pool, stateless_shift, guarded_recovery
 
 
 class WorkerAdapter(Protocol):
@@ -84,8 +84,33 @@ class Engine:
         # Stateless scheduled-shift identities are additive and do not
         # participate in legacy supervisor heartbeat or generation state.
         stateless_shift.initialize(self.db)
+        guarded_recovery.initialize(self.db)
 
     def close(self): self.db.close()
+
+    def guarded_release_qa_recover(self, *, credential_dir, evidence_dir, baseline, old_runtime_stopped_reviewed=False, actor, repair_approval=None, receipt_id=None,
+                                    deadline_seconds=30, monotonic=time.monotonic, fault_hook=None):
+        with self._lock:
+            return guarded_recovery.recover(self, credential_dir=credential_dir, evidence_dir=evidence_dir,
+                baseline=baseline, old_runtime_stopped_reviewed=old_runtime_stopped_reviewed,
+                actor=actor, repair_approval=repair_approval,
+                receipt_id=receipt_id, deadline_seconds=deadline_seconds,
+                monotonic=monotonic, fault_hook=fault_hook)
+
+    def guarded_release_qa_review(self, *, receipt_id, reviewer, reason, token, work_key, core_id, core_generation):
+        with self._lock:
+            return guarded_recovery.review_release(self, receipt_id=receipt_id,
+                reviewer=reviewer, reason=reason, token=token, work_key=work_key,
+                core_id=core_id, core_generation=core_generation)
+
+    def guarded_release_qa_approve(self, *, receipt_id, core_token, owner_approval):
+        with self._lock:
+            return guarded_recovery.approve_release(self, receipt_id=receipt_id,
+                                                    core_token=core_token, owner_approval=owner_approval)
+
+    def guarded_release_qa_release(self, *, receipt_id, actor):
+        with self._lock:
+            return guarded_recovery.release(self, receipt_id=receipt_id, actor=actor)
 
     def classify_supervisor_obligations(self, supervisor_id: str, generation: int, *,
                                         overdue_seconds: int = 3600, limit: int = 500):
@@ -948,7 +973,10 @@ class Engine:
         now=self.clock(); changed=[]
         self.db.execute("BEGIN IMMEDIATE")
         try:
-            rows=self.db.execute("SELECT * FROM supervisors WHERE revoked IS NULL AND lifecycle IN ('active','stale','inactive')").fetchall()
+            rows=self.db.execute("""SELECT * FROM supervisors s WHERE revoked IS NULL
+                AND lifecycle IN ('active','stale','inactive')
+                AND NOT EXISTS (SELECT 1 FROM guarded_recovery g
+                  WHERE g.supervisor_id=s.id AND g.state='active')""").fetchall()
             for row in rows:
                 age=now-(row["heartbeat"] if row["heartbeat"] is not None else row["created"])
                 target="orphaned" if age>=self.supervisor_orphan_seconds else "inactive" if age>=self.supervisor_inactive_seconds else "stale" if age>=self.supervisor_stale_seconds else None

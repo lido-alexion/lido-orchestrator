@@ -27,6 +27,50 @@ registered supervisor generation and #19 execution lease until a separately
 reviewed cutover; do not mix credentials or execution handles between these
 contracts. #18 wake/coalescing is discontinued and is not part of this shift
 contract.
+#### Guarded release QA recovery candidate boundary
+
+The guarded generation-2 to generation-3 QA recovery command is a trusted-local
+candidate, not permission to run it on operational state. A separately reviewed
+invocation must first stop every older reaper and database writer, verify that
+boundary with independent process evidence, and keep older runtimes stopped
+while the guard is active. The older reaper selects this target after its lease
+ages out and its update aborts against the guard trigger; its failure also
+rolls back unrelated reaping in that transaction. The
+`--old-runtime-stopped-reviewed` flag records an operator assertion and does
+not check process state.
+
+The recovery preimage must be independently approved before invocation. It
+binds every present real-schema table and row by count and digest, including
+global leases, tasks, emergency stop, recipients, claims, checkpoints, and
+quarantines. Review exact expected records and counts before approving its
+digest; a digest calculated from the current database at invocation is not an
+independent approval. For the Epic 26 gate, verify the exact three frozen
+Core61 generation-3 and QA62/QA97 generation-2 claims, 36 action quarantines,
+27 checkpoints, and the #26 revision-27 checkpoint against the approved
+records. If `supervisor_pool_action_quarantine` or its actual schema is not
+available to the review, stop; the compatible source initializes that table, but the existing schema and
+append-only triggers must match the approved preimage.
+The guarded candidate requires the canonical grant key
+`repo:github.com/lido-alexion/lido-orchestrator#issue:26` owned by
+`lido-core-delivery` generation 3, and rejects any nonterminal task inside
+the recovery transaction even if the approved preimage includes that task.
+The installed destination is the exact token filename in
+the protected `operator-state` directory. A separate protected evidence
+directory must retain a source-generation credential backup that binds the
+database token hash, even if the installed token file is absent.
+
+An uncertain result keeps the receipt and old credential backup. Forward repair
+requires a separate owner-approved record bound to the receipt, both token
+hashes, and the approved preimage digest. File and digest checks bind the
+record; they do not authenticate a human owner. Do not make a fresh takeover
+while a receipt exists. Guard release requires a fresh local generation-3 token
+check, the actual installed token binding, an effective exact Core grant,
+a separately approved owner release record bound to the preimage and exact QA
+review, a Core credential check, and an explicit release command. The Core
+credential proves registration identity; it does not establish owner approval.
+The approval file digest binds the record but does not authenticate a human
+owner. Local route credentials authenticate registrations, not chat accounts
+or people. Keep the guard until that release is separately authorized.
 
 First confirm that the installed, accepted release supports these commands via
 `lido-memory --help`. Until rollout, retain existing exclusive ownership,
