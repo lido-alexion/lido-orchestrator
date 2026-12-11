@@ -30,7 +30,11 @@ contract.
 #### Guarded release QA recovery candidate boundary
 
 The guarded generation-2 to generation-3 QA recovery command is a trusted-local
-candidate, not permission to run it on operational state. A separately reviewed
+candidate, not permission to run it on operational state. Its exact target
+predicate accepts stored `inactive` only after the inactive threshold, or
+stored `orphaned` only after the orphan threshold; the mutation compares the
+observed lifecycle, source generation, token hash, and age under the writer
+lock. Other lifecycles and generations remain ineligible. A separately reviewed
 invocation must first stop every older reaper and database writer, verify that
 boundary with independent process evidence, and keep older runtimes stopped
 while the guard is active. The older reaper selects this target after its lease
@@ -50,9 +54,12 @@ Core61 generation-3 and QA62/QA97 generation-2 claims, 36 action quarantines,
 records. If `supervisor_pool_action_quarantine` or its actual schema is not
 available to the review, stop; the compatible source initializes that table, but the existing schema and
 append-only triggers must match the approved preimage.
-The guarded candidate requires the canonical grant key
+The guarded candidate separately binds the current canonical Core owner to
+generation 4 in the approved full baseline and recovery guard. This does not
+change the frozen generation-3 Core61 or generation-2 QA62/QA97 claim shapes.
+It requires the canonical grant key
 `repo:github.com/lido-alexion/lido-orchestrator#issue:26` owned by
-`lido-core-delivery` generation 3, and rejects any nonterminal task inside
+`lido-core-delivery` generation 4, and rejects any nonterminal task inside
 the recovery transaction even if the approved preimage includes that task.
 The installed destination is the exact token filename in
 the protected `operator-state` directory. A separate protected evidence
@@ -63,10 +70,12 @@ An uncertain result keeps the receipt and old credential backup. Forward repair
 requires a separate owner-approved record bound to the receipt, both token
 hashes, and the approved preimage digest. File and digest checks bind the
 record; they do not authenticate a human owner. Do not make a fresh takeover
-while a receipt exists. Guard release requires a fresh local generation-3 token
-check, the actual installed token binding, an effective exact Core grant,
+while a receipt exists. Guard review and release require the exact active
+Core generation-4 owner and grant to QA generation 3. Review requires a fresh
+local QA generation-3 token check. Release requires the installed token binding,
 a separately approved owner release record bound to the preimage and exact QA
-review, a Core credential check, and an explicit release command. The Core
+review, and an explicit release command. Owner approval requires a Core
+credential check. The Core
 credential proves registration identity; it does not establish owner approval.
 The approval file digest binds the record but does not authenticate a human
 owner. Local route credentials authenticate registrations, not chat accounts

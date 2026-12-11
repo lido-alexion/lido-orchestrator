@@ -23,7 +23,7 @@ DEST_GENERATION = 3
 TOKEN_NAME = "lido-release-qa-supervisor.token"
 CORE_WORK_KEY = "repo:github.com/lido-alexion/lido-orchestrator#issue:26"
 CORE_OWNER = "lido-core-delivery"
-CORE_GRANT = {"work_key": CORE_WORK_KEY, "owner_id": CORE_OWNER, "owner_generation": 3}
+CORE_GRANT = {"work_key": CORE_WORK_KEY, "owner_id": CORE_OWNER, "owner_generation": 4}
 BASELINE_EXCLUDED = frozenset({"guarded_recovery", "guarded_recovery_release_reviews", "guarded_recovery_owner_approvals", "sqlite_sequence"})
 MAX_BASELINE_ROWS = 50_000
 MAX_BASELINE_BYTES = 16 * 1024 * 1024
@@ -330,19 +330,27 @@ def recover(engine, *, credential_dir: str | Path, evidence_dir: str | Path, bas
                     and sorted(claim_shapes) == expected_shapes)
                 core_owner = conn.execute("SELECT supervisor_id,generation FROM responsibility_owners WHERE work_key=?",
                                           (CORE_WORK_KEY,)).fetchone()
+                core_registration = conn.execute("SELECT generation FROM supervisors WHERE id=?",
+                                                 (CORE_OWNER,)).fetchone()
                 if (conn.execute("SELECT COUNT(*) FROM supervisor_pool_action_quarantine").fetchone()[0] != 36
                         or conn.execute("SELECT COUNT(*) FROM supervisor_pool_checkpoints").fetchone()[0] != 27
                         or checkpoint is None or checkpoint[0] != 27
                         or not exact_claims
-                        or core_owner is None or tuple(core_owner) != (CORE_OWNER, 3)):
+                        or core_owner is None or tuple(core_owner) != (CORE_OWNER, CORE_GRANT["owner_generation"])
+                        or core_registration is None or core_registration["generation"] != CORE_GRANT["owner_generation"]):
                     raise ValueError("exact Epic 26 owner, claims, quarantine, and checkpoint preimage required")
                 stop = conn.execute("SELECT value FROM control WHERE key='emergency_stop'").fetchone()
                 if stop is None or stop[0] != '0':
                     raise ValueError("approved emergency-stop-off baseline rejected")
+                source_lifecycle = row["lifecycle"] if row is not None else None
+                source_age = (now - (row["heartbeat"] if row["heartbeat"] is not None else row["created"])
+                              if row is not None else None)
+                source_age_threshold = (engine.supervisor_inactive_seconds if source_lifecycle == "inactive"
+                                        else engine.supervisor_orphan_seconds if source_lifecycle == "orphaned"
+                                        else None)
                 if (row is None or row["generation"] != SOURCE_GENERATION or row["revoked"] is not None
-                        or row["lifecycle"] != "inactive"
-                        or now - (row["heartbeat"] if row["heartbeat"] is not None else row["created"]) < engine.supervisor_inactive_seconds):
-                    raise ValueError("exact generation-2 inactive target predicate rejected")
+                        or source_age_threshold is None or source_age < source_age_threshold):
+                    raise ValueError("exact generation-2 inactive or orphaned target predicate rejected")
                 if new_receipt:
                     receipt["source_token_hash"] = row["token_hash"]
                 elif receipt["source_token_hash"] != row["token_hash"]:
@@ -392,9 +400,10 @@ def recover(engine, *, credential_dir: str | Path, evidence_dir: str | Path, bas
                 if monotonic() >= deadline:
                     raise TimeoutError("recovery deadline expired before database mutation")
                 changed = conn.execute("""UPDATE supervisors SET generation=?,token_hash=?,heartbeat=?,lifecycle='active',lifecycle_since=?
-                    WHERE id=? AND generation=? AND lifecycle='inactive' AND revoked IS NULL
-                      AND token_hash=?""",
-                    (DEST_GENERATION, receipt["token_hash"], now, now, TARGET, SOURCE_GENERATION, row["token_hash"]))
+                    WHERE id=? AND generation=? AND lifecycle=? AND revoked IS NULL
+                      AND token_hash=? AND COALESCE(heartbeat,created)<=?""",
+                    (DEST_GENERATION, receipt["token_hash"], now, now, TARGET, SOURCE_GENERATION,
+                     source_lifecycle, row["token_hash"], now - source_age_threshold))
                 if changed.rowcount != 1:
                     raise ValueError("exact target compare-and-set rejected")
                 owned = conn.execute("SELECT work_key,description FROM responsibilities WHERE supervisor_id=? AND generation=?",

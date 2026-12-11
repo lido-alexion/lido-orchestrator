@@ -29,6 +29,8 @@ def seed_epic26(engine):
         token_hash=hashlib.sha256(("d" * 48).encode()).hexdigest())
     engine.supervisor_lifecycle(CORE_OWNER, action="takeover", actor="fixture",
         token_hash=hashlib.sha256(("e" * 48).encode()).hexdigest())
+    engine.supervisor_lifecycle(CORE_OWNER, action="takeover", actor="fixture",
+        token_hash=hashlib.sha256(("f" * 48).encode()).hexdigest())
     # Current Engine creates the real quarantine schema; use it directly.
     conn.execute("INSERT INTO supervisor_pool_checkpoints VALUES(?,?,?,?,?,?,?,?,?)",
                  (CORE_WORK_KEY, 27, "{}", "0" * 64, "synthetic", TARGET, 2, "old-run", 1000.0))
@@ -123,7 +125,7 @@ class GuardedRecoveryTests(unittest.TestCase):
         self.engine.register_supervisor("unrelated", "fixture", "other-worker",
             token_hash=hashlib.sha256(("c" * 48).encode()).hexdigest(),
             responsibilities=[{"project": "fixture", "work_id": "other", "description": "Synthetic other"}])
-        self.core_token = "e" * 48
+        self.core_token = "f" * 48
         self.engine.supervisor_lifecycle(TARGET, action="takeover", actor="fixture",
             token_hash=hashlib.sha256(self.second.encode()).hexdigest())
         (self.private / TOKEN_NAME).write_text(self.second + "\n")
@@ -261,7 +263,7 @@ class GuardedRecoveryTests(unittest.TestCase):
         self.engine.supervisor_heartbeat(TARGET, token=token, generation=3)
         self.now[0] = 1041.0
         self.engine.supervisor_heartbeat(TARGET, token=token, generation=3)
-        self.engine.supervisor_heartbeat(CORE_OWNER, token=self.core_token, generation=3)
+        self.engine.supervisor_heartbeat(CORE_OWNER, token=self.core_token, generation=4)
         self.now[0] = 1050.0
         changed = self.engine.reap_supervisors(actor="fixture")
         self.assertEqual(["unrelated"], [item["supervisor_id"] for item in changed])
@@ -271,11 +273,11 @@ class GuardedRecoveryTests(unittest.TestCase):
         self.engine.supervisor_lifecycle("unrelated", action="resume", actor="fixture")
         core_token = self.core_token
         core_key = CORE_WORK_KEY
-        self.engine.supervisor_heartbeat(CORE_OWNER, token=core_token, generation=3)
+        self.engine.supervisor_heartbeat(CORE_OWNER, token=core_token, generation=4)
         self.engine.supervisor_heartbeat(TARGET, token=token, generation=3)
-        core_lease = execution_lease.acquire(conn, CORE_OWNER, generation=3, token=core_token,
+        core_lease = execution_lease.acquire(conn, CORE_OWNER, generation=4, token=core_token,
                                              now=self.now[0], stale_seconds=10)
-        delegated = supervisor_pool.delegate(conn, CORE_OWNER, 3, core_token, core_key, TARGET, 3,
+        delegated = supervisor_pool.delegate(conn, CORE_OWNER, 4, core_token, core_key, TARGET, 3,
                                              lease=core_lease, clock=lambda: self.now[0], stale_seconds=10)
         self.assertEqual(CORE_WORK_KEY, delegated["work_key"])
         with self.assertRaises(ValueError):
@@ -286,20 +288,32 @@ class GuardedRecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "credential"):
             self._cli("guarded-release-qa-review", "--receipt-id", receipt_id,
                       "--reviewer", "one", "--reason", "synthetic review",
-                      "--work-key", core_key, "--core-id", CORE_OWNER, "--core-generation", "3",
+                      "--work-key", core_key, "--core-id", CORE_OWNER, "--core-generation", "4",
                       stdin_token="wrong-token")
+        with self.assertRaisesRegex(ValueError, "reviewed grant differs"):
+            self._cli("guarded-release-qa-review", "--receipt-id", receipt_id,
+                      "--reviewer", "one", "--reason", "synthetic review",
+                      "--work-key", core_key, "--core-id", CORE_OWNER, "--core-generation", "3",
+                      stdin_token=token)
+        conn.execute("UPDATE supervisors SET heartbeat=? WHERE id=?", (1039.0, CORE_OWNER))
+        with self.assertRaisesRegex(ValueError, "effective Core grant"):
+            self._cli("guarded-release-qa-review", "--receipt-id", receipt_id,
+                      "--reviewer", "one", "--reason", "synthetic review",
+                      "--work-key", core_key, "--core-id", CORE_OWNER, "--core-generation", "4",
+                      stdin_token=token)
+        self.engine.supervisor_heartbeat(CORE_OWNER, token=core_token, generation=4)
         installed = self.private / TOKEN_NAME
         parked = self.private / "parked.token"
         installed.rename(parked)
         with self.assertRaisesRegex(ValueError, "installed credential"):
             self._cli("guarded-release-qa-review", "--receipt-id", receipt_id,
                       "--reviewer", "one", "--reason", "synthetic review",
-                      "--work-key", core_key, "--core-id", CORE_OWNER, "--core-generation", "3",
+                      "--work-key", core_key, "--core-id", CORE_OWNER, "--core-generation", "4",
                       stdin_token=token)
         parked.rename(installed)
         reviewed = self._cli("guarded-release-qa-review", "--receipt-id", receipt_id,
                              "--reviewer", "one", "--reason", "separate review",
-                             "--work-key", core_key, "--core-id", CORE_OWNER, "--core-generation", "3",
+                             "--work-key", core_key, "--core-id", CORE_OWNER, "--core-generation", "4",
                              stdin_token=token)
         self.assertEqual("reviewed", reviewed["state"])
         with self.assertRaises(ValueError):
@@ -308,7 +322,7 @@ class GuardedRecoveryTests(unittest.TestCase):
         review = conn.execute("SELECT * FROM guarded_recovery_release_reviews WHERE receipt_id=?", (receipt_id,)).fetchone()
         approval = {"decision": "release_guard", "receipt_id": receipt_id,
                     "preimage_sha256": guard["preimage_sha256"], "qa_token_hash": guard["token_hash"],
-                    "work_key": core_key, "core_id": CORE_OWNER, "core_generation": 3,
+                    "work_key": core_key, "core_id": CORE_OWNER, "core_generation": 4,
                     "reviewed_at": review["reviewed"], "reviewer": review["reviewer"],
                     "review_reason": review["reason"], "approval_reference": "synthetic-separate-owner-record",
                     "reason": "owner approves exact reviewed guard"}
@@ -331,13 +345,21 @@ class GuardedRecoveryTests(unittest.TestCase):
         approval_path.write_text(approval_raw)
         self._cli("guarded-release-qa-approve", "--receipt-id", receipt_id,
                   *approval_args, stdin_token=core_token)
-        supervisor_pool.revoke(conn, CORE_OWNER, 3, core_token, core_key, lease=core_lease,
+        conn.execute("UPDATE responsibility_owners SET generation=3 WHERE work_key=?", (core_key,))
+        with self.assertRaisesRegex(ValueError, "effective Core grant"):
+            self._cli("guarded-release-qa-release", "--receipt-id", receipt_id, "--actor", "two")
+        conn.execute("UPDATE responsibility_owners SET generation=4 WHERE work_key=?", (core_key,))
+        conn.execute("UPDATE supervisors SET heartbeat=? WHERE id=?", (1039.0, CORE_OWNER))
+        with self.assertRaisesRegex(ValueError, "effective Core grant"):
+            self._cli("guarded-release-qa-release", "--receipt-id", receipt_id, "--actor", "two")
+        self.engine.supervisor_heartbeat(CORE_OWNER, token=core_token, generation=4)
+        supervisor_pool.revoke(conn, CORE_OWNER, 4, core_token, core_key, lease=core_lease,
                                actor="synthetic", delegate_id=TARGET, delegate_generation=3,
                                clock=lambda: self.now[0], stale_seconds=10)
         with self.assertRaisesRegex(ValueError, "effective Core grant"):
             self._cli("guarded-release-qa-release", "--receipt-id", receipt_id, "--actor", "two")
         self.assertEqual("active", conn.execute("SELECT state FROM guarded_recovery WHERE supervisor_id=?", (TARGET,)).fetchone()[0])
-        regrant = supervisor_pool.delegate(conn, CORE_OWNER, 3, core_token, core_key, TARGET, 3,
+        regrant = supervisor_pool.delegate(conn, CORE_OWNER, 4, core_token, core_key, TARGET, 3,
                                            lease=core_lease, clock=lambda: self.now[0], stale_seconds=10)
         self.assertFalse(regrant["idempotent"])
         released = self._cli("guarded-release-qa-release", "--receipt-id", receipt_id, "--actor", "two")
@@ -373,6 +395,36 @@ class GuardedRecoveryTests(unittest.TestCase):
         for thread in threads: thread.join(10)
         self.assertEqual(["bound", "rejected"], sorted(results))
         self.assertEqual(1, len(list(self.evidence.glob("receipt-*.json"))))
+
+    def test_exact_orphaned_generation_two_target_requires_orphan_age(self):
+        conn = self.engine.db
+        conn.execute("UPDATE supervisors SET lifecycle='orphaned' WHERE id=?", (TARGET,))
+        with self.assertRaisesRegex(ValueError, "target predicate"):
+            self._recover()
+        self.assertFalse(list(self.evidence.glob("receipt-*.json")))
+        self.assertEqual(self.second + "\n", (self.private / TOKEN_NAME).read_text())
+        self.now[0] = 1040.0
+        result = self._recover()
+        self.assertEqual("bound", result["state"])
+        self.assertEqual(3, self.engine.supervisor_status(TARGET)["generation"])
+
+    def test_other_target_lifecycles_and_wrong_core_owner_reject(self):
+        conn = self.engine.db
+        for lifecycle in ("active", "stale", "suspended", "completed", "deboarded"):
+            with self.subTest(lifecycle=lifecycle):
+                conn.execute("UPDATE supervisors SET lifecycle=? WHERE id=?", (lifecycle, TARGET))
+                with self.assertRaisesRegex(ValueError, "target predicate"):
+                    self._recover()
+                self.assertFalse(list(self.evidence.glob("receipt-*.json")))
+        conn.execute("UPDATE supervisors SET lifecycle='inactive' WHERE id=?", (TARGET,))
+        conn.execute("UPDATE responsibility_owners SET generation=3 WHERE work_key=?", (CORE_WORK_KEY,))
+        with self.assertRaisesRegex(ValueError, "exact Epic 26"):
+            self._recover()
+        conn.execute("UPDATE responsibility_owners SET generation=4 WHERE work_key=?", (CORE_WORK_KEY,))
+        conn.execute("UPDATE supervisors SET generation=3 WHERE id=?", (CORE_OWNER,))
+        with self.assertRaisesRegex(ValueError, "exact Epic 26"):
+            self._recover()
+        self.assertFalse(list(self.evidence.glob("receipt-*.json")))
 
     def test_faults_repair_only_with_retained_exact_receipt(self):
         for point in ("staged", "pre_rename", "post_rename", "pre_commit", "post_commit"):
